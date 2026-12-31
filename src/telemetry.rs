@@ -17,7 +17,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
-const MAX_HISTORY_SAMPLES: usize = 60;
+pub const MAX_HISTORY_SAMPLES: usize = 60;
 const CURVE_COOLDOWN: Duration = Duration::from_secs(3);
 const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
 /// Consecutive polls without a CPU temperature before manual/curve fans go back to Auto.
