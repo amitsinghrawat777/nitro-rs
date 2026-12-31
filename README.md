@@ -72,6 +72,11 @@ Measured live on an **Acer Nitro V 15 (`ANV15-52`, Core i5-13420H, RTX 5050 Lapt
 - **Windows Power Plans, Sticky Keys toggle, Auto-Start on Login** (elevated Scheduled Task in tray mode), and **Start Menu Shortcut** creator.
 - **System Checkup:** Battery wear & cycle count health, NVMe/disk health & free space, RAM check, and a **shader-safe Quick Cleanup** (cleans temp/cache folders while explicitly preserving `NVIDIA\DXCache`).
 
+### Automatic Updates
+- Checks this repository's GitHub releases shortly after start and once a day. A newer version is downloaded over HTTPS, verified against the SHA-256 checksum GitHub publishes, and used from the next start. nitro-rs never restarts by itself.
+- Turn it off under **Dashboard → App & Startup → Update automatically from GitHub**, or with `auto_update=false` in `config.ini`. With it off, nitro-rs contacts GitHub only when you click **Update now**.
+- **For maintainers:** an update is offered only for a published, non-prerelease release tagged `vX.Y.Z` with the exe attached as `nitro-rs.exe`. The tag must match the version in `Cargo.toml`.
+
 ### Native Tray & Unified Branding
 - Single-source vector/SSAA Nitro-RS emblem shared across the embedded Windows `.exe` multi-size `.ico` (`16/32/48/64/256`), window titlebar/taskbar icon, system tray icon, and in-app header mark.
 - **Hide to Tray** trims the working set via `EmptyWorkingSet` down to ~30 MB Private WS while keeping fan curves and thermal failsafe active in the background.
@@ -202,6 +207,8 @@ nitro-rs/
     ├── personal.rs       # 80% BatteryControl WMI, Magnification.dll Bluelight Shield, StickyKeys
     ├── checkup.rs        # Battery/storage/RAM health checks & shader-safe Quick Cleanup
     ├── config.rs         # %APPDATA%\nitro-rs\config.ini loader/saver & curve evaluator
+    ├── updater.rs        # Verified automatic updates from GitHub releases
+    ├── single_instance.rs # One running copy; elevated launch replaces a normal one
     ├── power_plan.rs     # Windows powercfg plan listing & switching
     ├── autostart.rs      # Elevated Scheduled Task auto-start, Start Menu shortcut, WS trim
     ├── branding.rs       # Unified tray/window/header icon bindings

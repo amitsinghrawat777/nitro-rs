@@ -95,6 +95,7 @@ impl FanCurveConfig {
 pub struct AppConfig {
     pub hide_on_close: bool,
     pub link_fans: bool,
+    pub auto_update: bool,
     pub custom_cpu_pct: u8,
     pub custom_gpu_pct: u8,
     pub curve: FanCurveConfig,
@@ -105,6 +106,7 @@ impl Default for AppConfig {
         Self {
             hide_on_close: true,
             link_fans: true,
+            auto_update: true,
             custom_cpu_pct: 50,
             custom_gpu_pct: 50,
             curve: FanCurveConfig::default(),
@@ -146,6 +148,11 @@ impl AppConfig {
                 "link_fans" => {
                     if let Ok(b) = v.parse::<bool>() {
                         cfg.link_fans = b;
+                    }
+                }
+                "auto_update" => {
+                    if let Ok(b) = v.parse::<bool>() {
+                        cfg.auto_update = b;
                     }
                 }
                 "custom_cpu_pct" => {
@@ -224,6 +231,7 @@ impl AppConfig {
         let body = format!(
             "hide_on_close={}\n\
              link_fans={}\n\
+             auto_update={}\n\
              custom_cpu_pct={}\n\
              custom_gpu_pct={}\n\
              hysteresis_c={}\n\
@@ -237,6 +245,7 @@ impl AppConfig {
              p3_fan={}\n",
             self.hide_on_close,
             self.link_fans,
+            self.auto_update,
             self.custom_cpu_pct.clamp(MIN_CURVE_FAN_PCT, MAX_CURVE_FAN_PCT),
             self.custom_gpu_pct.clamp(MIN_CURVE_FAN_PCT, MAX_CURVE_FAN_PCT),
             curve.hysteresis_c,

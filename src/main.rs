@@ -10,6 +10,7 @@ mod single_instance;
 mod telemetry;
 mod tray;
 mod ui;
+mod updater;
 
 use acer_wmi::AcerWmiClient;
 use ec_hid::EcHidClient;
@@ -52,7 +53,9 @@ fn main() -> eframe::Result<()> {
 
     let start_hidden = args.iter().any(|a| a == "--tray" || a == "--minimized");
 
-    let Some(instance) = single_instance::acquire(start_hidden) else {
+    let after_update = args.iter().any(|a| a == updater::AFTER_UPDATE_FLAG);
+
+    let Some(instance) = single_instance::acquire(start_hidden, after_update) else {
         return Ok(());
     };
 
