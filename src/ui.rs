@@ -24,6 +24,7 @@ use crate::tray::{
     find_window_by_title, hide_window_native, request_quit, request_show, show_window_native,
     TrayAction, TrayManager,
 };
+use crate::updater::{UpdateStatus, Updater};
 use eframe::egui::{
     self, text::LayoutJob, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Layout,
     Mesh, Pos2, Rect, RichText, Sense, Shape, Stroke, StrokeKind, TextFormat, Vec2,
@@ -118,6 +119,8 @@ pub struct NitroApp {
     tray: Option<TrayManager>,
     /// Requests from later launches of nitro-rs.
     instance_rx: Receiver<TrayAction>,
+    updater: Updater,
+    update_error: Option<String>,
 }
 
 impl NitroApp {
@@ -173,6 +176,8 @@ impl NitroApp {
             Err(e) => (None, Some(Err(e))),
         };
 
+        let updater = Updater::start(config.auto_update, cc.egui_ctx.clone());
+
         Self {
             telemetry,
             config,
@@ -208,7 +213,22 @@ impl NitroApp {
             hwnd,
             tray,
             instance_rx,
+            updater,
+            update_error: None,
         }
+    }
+
+    /// Restores the display colors, puts managed fans back to Auto and ends the process.
+    fn quit_now(&mut self) -> ! {
+        self.force_quit = true;
+        // First, because the telemetry thread may end the process at any moment now, which would
+        // leave a dead icon in the tray.
+        self.tray = None;
+        if let Ok(mut bl) = self.bluelight.lock() {
+            bl.restore();
+        }
+        self.telemetry.shutdown();
+        std::process::exit(0);
     }
 
     fn ensure_hwnd(&self) {
@@ -300,17 +320,7 @@ impl eframe::App for NitroApp {
         for action in actions.into_iter().chain(requested) {
             match action {
                 TrayAction::Show => self.restore_from_tray(ctx),
-                TrayAction::Quit => {
-                    self.force_quit = true;
-                    // First, because the telemetry thread may end the process at any moment now,
-                    // which would leave a dead icon in the tray.
-                    self.tray = None;
-                    if let Ok(mut bl) = self.bluelight.lock() {
-                        bl.restore();
-                    }
-                    self.telemetry.shutdown();
-                    std::process::exit(0);
-                }
+                TrayAction::Quit => self.quit_now(),
             }
         }
 
@@ -346,6 +356,10 @@ impl eframe::App for NitroApp {
                             centered_container(ui, |ui| {
                                 if let Some(alert) = &snap.failsafe_alert {
                                     self.render_failsafe_banner(ui, alert);
+                                    ui.add_space(12.0);
+                                }
+                                if let UpdateStatus::Installed { version, .. } = self.updater.status() {
+                                    self.render_update_notice(ui, &version.to_string());
                                     ui.add_space(12.0);
                                 }
                                 if snap.acer.status == WmiStatus::NeedsAdmin
@@ -554,6 +568,25 @@ impl NitroApp {
         }
     }
 
+    fn render_update_notice(&mut self, ui: &mut egui::Ui, version: &str) {
+        if notice_banner(
+            ui,
+            CYAN,
+            &format!("nitro-rs {version} is ready"),
+            Some("Restart now, or it will be used next time. Restarting sets the fans to Auto and turns the curve off."),
+            "Restart now",
+        ) {
+            match self.updater.launch_new_version() {
+                Ok(()) => self.quit_now(),
+                Err(e) => self.update_error = Some(e),
+            }
+        }
+        if let Some(err) = &self.update_error {
+            ui.add_space(4.0);
+            ui.label(RichText::new(err).size(T_SM).color(ACCENT));
+        }
+    }
+
     fn render_admin_notice(&mut self, ui: &mut egui::Ui) {
         if notice_banner(
             ui,
@@ -563,15 +596,7 @@ impl NitroApp {
             "Restart as administrator",
         ) {
             match relaunch_elevated() {
-                Ok(()) => {
-                    self.force_quit = true;
-                    self.tray = None; // Before shutdown, so no dead icon is left behind.
-                    if let Ok(mut bl) = self.bluelight.lock() {
-                        bl.restore();
-                    }
-                    self.telemetry.shutdown();
-                    std::process::exit(0);
-                }
+                Ok(()) => self.quit_now(),
                 Err(e) => self.elevate_error = Some(e),
             }
         }
@@ -900,12 +925,58 @@ impl NitroApp {
                         self.startup_status = Some(res);
                     }
 
+                    ui.add_space(2.0);
+                    if toggle_switch(
+                        ui,
+                        &mut self.config.auto_update,
+                        "Update automatically from GitHub",
+                        OK,
+                    ) {
+                        let _ = self.config.save();
+                        self.updater.set_automatic(self.config.auto_update);
+                    }
+
                     ui.add_space(8.0);
+                    let update = self.updater.status();
+                    let update_busy = matches!(
+                        update,
+                        UpdateStatus::Checking
+                            | UpdateStatus::Downloading(_)
+                            | UpdateStatus::Installed { .. }
+                    );
                     ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(!update_busy, subtle_btn("Update now"))
+                            .clicked()
+                        {
+                            self.updater.check_now();
+                        }
                         if ui.add(subtle_btn("Create Start Menu Shortcut")).clicked() {
                             self.startup_status = Some(create_start_menu_shortcut());
                         }
                     });
+
+                    let update_line: Option<(String, Color32)> = match update {
+                        UpdateStatus::Idle => None,
+                        UpdateStatus::Checking => {
+                            Some(("Checking for updates...".into(), TEXT_MUTED))
+                        }
+                        UpdateStatus::Downloading(v) => {
+                            Some((format!("Downloading version {v}..."), TEXT_MUTED))
+                        }
+                        UpdateStatus::UpToDate => Some((
+                            concat!("Version ", env!("CARGO_PKG_VERSION"), " is up to date").into(),
+                            OK,
+                        )),
+                        UpdateStatus::Installed { version, .. } => {
+                            Some((format!("Version {version} is used from the next start"), OK))
+                        }
+                        UpdateStatus::Failed(e) => Some((e, WARN)),
+                    };
+                    if let Some((text, color)) = update_line {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(text).size(T_SM).color(color));
+                    }
 
                     if let Some(status) = &self.startup_status {
                         ui.add_space(6.0);

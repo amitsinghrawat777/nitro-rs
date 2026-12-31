@@ -92,12 +92,18 @@ pub struct Instance {
 }
 
 /// Returns `None` when another copy is already running and this one should exit.
-pub fn acquire(start_hidden: bool) -> Option<Instance> {
+/// `after_update` waits for the previous version to finish quitting.
+pub fn acquire(start_hidden: bool, after_update: bool) -> Option<Instance> {
     let elevated = unsafe { IsUserAnAdmin() } != 0;
-    acquire_named(NAME_PREFIX, elevated, start_hidden)
+    acquire_named(NAME_PREFIX, elevated, start_hidden, after_update)
 }
 
-fn acquire_named(prefix: &str, elevated: bool, start_hidden: bool) -> Option<Instance> {
+fn acquire_named(
+    prefix: &str,
+    elevated: bool,
+    start_hidden: bool,
+    after_update: bool,
+) -> Option<Instance> {
     let mutex = unsafe { CreateMutexW(ptr::null(), 0, wide(prefix).as_ptr()) };
     if mutex == 0 {
         if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
@@ -113,7 +119,8 @@ fn acquire_named(prefix: &str, elevated: bool, start_hidden: bool) -> Option<Ins
         });
     }
 
-    let owned = wait_for_mutex(mutex, 0)
+    let first_wait = if after_update { TAKEOVER_TIMEOUT_MS } else { 0 };
+    let owned = wait_for_mutex(mutex, first_wait)
         || (elevated
             && signal(&quit_name(prefix))
             && wait_for_mutex(mutex, TAKEOVER_TIMEOUT_MS));
@@ -248,7 +255,7 @@ mod tests {
     /// Mutexes belong to threads, so another thread behaves like another process here.
     fn launch(prefix: &str, elevated: bool, start_hidden: bool) -> bool {
         let prefix = prefix.to_string();
-        thread::spawn(move || acquire_named(&prefix, elevated, start_hidden).is_some())
+        thread::spawn(move || acquire_named(&prefix, elevated, start_hidden, false).is_some())
             .join()
             .unwrap()
     }
@@ -267,7 +274,7 @@ mod tests {
     #[test]
     fn second_launch_shows_the_running_copy_and_exits() {
         let p = prefix("show");
-        let rx = listen(acquire_named(&p, false, false).expect("first copy runs"));
+        let rx = listen(acquire_named(&p, false, false, false).expect("first copy runs"));
         assert!(!launch(&p, false, false));
         assert_eq!(rx.recv_timeout(SOON), Ok(InstanceRequest::Show));
     }
@@ -275,7 +282,7 @@ mod tests {
     #[test]
     fn second_tray_launch_exits_without_opening_the_window() {
         let p = prefix("hidden");
-        let rx = listen(acquire_named(&p, false, false).expect("first copy runs"));
+        let rx = listen(acquire_named(&p, false, false, false).expect("first copy runs"));
         assert!(!launch(&p, false, true));
         assert!(rx.recv_timeout(BRIEFLY).is_err());
     }
@@ -283,10 +290,10 @@ mod tests {
     #[test]
     fn elevated_launch_replaces_a_normal_copy() {
         let p = prefix("takeover");
-        let first = acquire_named(&p, false, false).expect("first copy runs");
+        let first = acquire_named(&p, false, false, false).expect("first copy runs");
         let rx = listen(first);
         let p2 = p.clone();
-        let second = thread::spawn(move || acquire_named(&p2, true, false).is_some());
+        let second = thread::spawn(move || acquire_named(&p2, true, false, false).is_some());
         assert_eq!(rx.recv_timeout(SOON), Ok(InstanceRequest::Quit));
         assert!(!second.is_finished(), "must wait until the old copy is gone");
         unsafe { ReleaseMutex(first.mutex) };
@@ -296,11 +303,24 @@ mod tests {
     #[test]
     fn elevated_copy_is_never_asked_to_quit() {
         let p = prefix("elevated");
-        let rx = listen(acquire_named(&p, true, false).expect("first copy runs"));
+        let rx = listen(acquire_named(&p, true, false, false).expect("first copy runs"));
         for second_is_elevated in [true, false] {
             assert!(!launch(&p, second_is_elevated, false));
             assert_eq!(rx.recv_timeout(SOON), Ok(InstanceRequest::Show));
         }
+    }
+
+    #[test]
+    fn updated_copy_waits_for_the_old_one_without_disturbing_it() {
+        let p = prefix("updated");
+        let first = acquire_named(&p, false, false, false).expect("first copy runs");
+        let rx = listen(first);
+        let p2 = p.clone();
+        let second = thread::spawn(move || acquire_named(&p2, false, false, true).is_some());
+        assert!(rx.recv_timeout(BRIEFLY).is_err());
+        assert!(!second.is_finished(), "must wait until the old copy is gone");
+        unsafe { ReleaseMutex(first.mutex) };
+        assert!(second.join().unwrap());
     }
 
     #[test]
