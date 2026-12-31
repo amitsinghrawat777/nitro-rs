@@ -6,7 +6,7 @@ use crate::telemetry::TelemetryControl;
 use eframe::egui;
 use std::sync::{
     atomic::{AtomicIsize, Ordering},
-    mpsc::{self, Receiver},
+    mpsc::{self, Receiver, Sender},
     Arc, Mutex,
 };
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -51,6 +51,36 @@ pub fn hide_window_native(hwnd: isize) {
 pub enum TrayAction {
     Show,
     Quit,
+}
+
+/// Brings the window back. Also works while it is hidden and egui is not repainting.
+pub fn request_show(tx: &Sender<TrayAction>, ctx: &egui::Context, hwnd: &AtomicIsize) {
+    // Send first, so the request is already waiting if showing the window triggers a repaint.
+    let _ = tx.send(TrayAction::Show);
+    show_window_native(hwnd.load(Ordering::Relaxed));
+    ctx.request_repaint();
+}
+
+/// Quits after restoring the display colors and putting managed fans back to Auto.
+pub fn request_quit(
+    tx: &Sender<TrayAction>,
+    ctx: &egui::Context,
+    hwnd: &AtomicIsize,
+    bluelight: &Mutex<BluelightController>,
+    control: &TelemetryControl,
+) {
+    if let Ok(mut bl) = bluelight.lock() {
+        bl.restore();
+    }
+    let _ = tx.send(TrayAction::Quit);
+    let h = hwnd.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            ShowWindow(h, SW_SHOWNOACTIVATE);
+        }
+    }
+    ctx.request_repaint();
+    control.quit_and_restore_auto();
 }
 
 pub struct TrayManager {
@@ -108,9 +138,7 @@ impl TrayManager {
         let hwnd_menu = Arc::clone(&hwnd);
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             if event.id == id_show {
-                show_window_native(hwnd_menu.load(Ordering::Relaxed));
-                let _ = tx_menu.send(TrayAction::Show);
-                ctx_menu.request_repaint();
+                request_show(&tx_menu, &ctx_menu, &hwnd_menu);
             } else if event.id == id_mode_quiet {
                 control.set_operating_mode(OperatingMode::Quiet);
                 ctx_menu.request_repaint();
@@ -130,18 +158,7 @@ impl TrayManager {
                 control.set_fan_mode(FanMode::Max);
                 ctx_menu.request_repaint();
             } else if event.id == id_quit {
-                if let Ok(mut bl) = bluelight.lock() {
-                    bl.restore();
-                }
-                let _ = tx_menu.send(TrayAction::Quit);
-                let h = hwnd_menu.load(Ordering::Relaxed);
-                if h != 0 {
-                    unsafe {
-                        ShowWindow(h, SW_SHOWNOACTIVATE);
-                    }
-                }
-                ctx_menu.request_repaint();
-                control.quit_and_restore_auto();
+                request_quit(&tx_menu, &ctx_menu, &hwnd_menu, &bluelight, &control);
             }
         }));
 
@@ -157,9 +174,7 @@ impl TrayManager {
                     ..
                 }
             ) {
-                show_window_native(hwnd.load(Ordering::Relaxed));
-                let _ = tx.send(TrayAction::Show);
-                ctx.request_repaint();
+                request_show(&tx, &ctx, &hwnd);
             }
         }));
 
