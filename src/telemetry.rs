@@ -22,6 +22,45 @@ const CURVE_COOLDOWN: Duration = Duration::from_secs(3);
 const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
 /// Consecutive polls without a CPU temperature before manual/curve fans go back to Auto.
 const MAX_CPU_TEMP_MISSES: u32 = 3;
+/// Pause between attempts when the EC refuses to leave an AC-only mode on battery.
+const BATTERY_FALLBACK_RETRY: Duration = Duration::from_secs(10);
+
+/// Switches from Performance or Turbo to Balanced while the laptop runs on battery.
+#[derive(Debug, Default)]
+struct BatteryFallback {
+    last_attempt: Option<Instant>,
+}
+
+impl BatteryFallback {
+    /// Returns the mode to leave, if a switch to Balanced should be tried now.
+    fn check(&mut self, mode: &OperatingModeSnapshot, now: Instant) -> Option<OperatingMode> {
+        let Some(from) = mode.ac_mode_on_battery() else {
+            self.last_attempt = None;
+            return None;
+        };
+        if self
+            .last_attempt
+            .is_some_and(|t| now.duration_since(t) < BATTERY_FALLBACK_RETRY)
+        {
+            return None;
+        }
+        self.last_attempt = Some(now);
+        Some(from)
+    }
+}
+
+fn switch_to_battery_mode(ec_hid: &EcHidClient, from: OperatingMode) -> Result<String, String> {
+    match ec_hid.set_operating_mode(OperatingMode::Balanced) {
+        Ok(_) => Ok(format!(
+            "Running on battery: switched from {} to Balanced",
+            from.label()
+        )),
+        Err(e) => Err(format!(
+            "Running on battery, but {} could not be switched to Balanced, retrying ({e})",
+            from.label()
+        )),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FailsafeReason {
@@ -271,9 +310,16 @@ enum WorkerCmd {
 #[derive(Clone)]
 pub struct TelemetryControl {
     tx: Sender<WorkerCmd>,
+    shared: Arc<RwLock<TelemetrySnapshot>>,
 }
 
 impl TelemetryControl {
+    pub fn can_select_mode(&self, mode: OperatingMode) -> bool {
+        self.shared
+            .read()
+            .is_ok_and(|snap| snap.operating_mode.can_select(mode).is_ok())
+    }
+
     pub fn set_fan_mode(&self, mode: FanMode) {
         let _ = self.tx.send(WorkerCmd::SetFan(mode));
     }
@@ -335,6 +381,7 @@ impl TelemetryHandle {
                 let mut failsafe = FanFailsafe::default();
                 let mut last_gpu_temp: Option<u32> = None;
                 let mut exit_after_restore = false;
+                let mut battery_fallback = BatteryFallback::default();
 
                 loop {
                     if tick % 5 == 0 {
@@ -344,6 +391,10 @@ impl TelemetryHandle {
                     }
                     if tick % 2 == 0 {
                         cached_mode = ec_hid.read_snapshot();
+                        if let Some(from) = battery_fallback.check(&cached_mode, Instant::now()) {
+                            mode_action = Some(switch_to_battery_mode(&ec_hid, from));
+                            cached_mode = ec_hid.read_snapshot();
+                        }
                     }
                     tick = tick.wrapping_add(1);
 
@@ -544,6 +595,7 @@ impl TelemetryHandle {
     pub fn control(&self) -> TelemetryControl {
         TelemetryControl {
             tx: self.tx.clone(),
+            shared: Arc::clone(&self.shared),
         }
     }
 
@@ -849,5 +901,29 @@ mod tests {
         assert!(msg.contains("CPU no reading / GPU 70°C"), "{msg}");
         assert!(msg.contains("Could not restore fans to Auto"), "{msg}");
         assert!(msg.contains("WMI down"), "{msg}");
+    }
+
+    #[test]
+    fn battery_fallback_retries_slowly_and_resets_on_ac() {
+        let mode = |ac, current| OperatingModeSnapshot {
+            status: crate::ec_hid::EcHidStatus::Ready,
+            ac_plugged: Some(ac),
+            current: Some(current),
+            ..Default::default()
+        };
+        let turbo = Some(OperatingMode::Turbo);
+        let on_battery = mode(false, OperatingMode::Turbo);
+        let start = Instant::now();
+        let after = |secs| start + Duration::from_secs(secs);
+        let mut fallback = BatteryFallback::default();
+
+        assert_eq!(fallback.check(&mode(true, OperatingMode::Turbo), start), None);
+        assert_eq!(fallback.check(&on_battery, start), turbo);
+        // The EC refused: wait before asking again.
+        assert_eq!(fallback.check(&on_battery, after(2)), None);
+        assert_eq!(fallback.check(&on_battery, after(10)), turbo);
+        // Once solved, unplugging again is handled right away.
+        assert_eq!(fallback.check(&mode(false, OperatingMode::Balanced), after(12)), None);
+        assert_eq!(fallback.check(&on_battery, after(14)), turbo);
     }
 }

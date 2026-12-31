@@ -4,6 +4,7 @@ use crate::ec_hid::OperatingMode;
 use crate::personal::BluelightController;
 use crate::telemetry::TelemetryControl;
 use eframe::egui;
+use std::cell::RefCell;
 use std::sync::{
     atomic::{AtomicIsize, Ordering},
     mpsc::{self, Receiver, Sender},
@@ -83,6 +84,21 @@ pub fn request_quit(
     control.quit_and_restore_auto();
 }
 
+thread_local! {
+    /// Mode entries of the tray menu. Menu items may only be used on the thread that created them,
+    /// which is also the one that receives tray events.
+    static MODE_ITEMS: RefCell<Vec<(OperatingMode, MenuItem)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Greys out modes that cannot be used now, such as Performance and Turbo on battery.
+fn refresh_mode_items(control: &TelemetryControl) {
+    MODE_ITEMS.with_borrow(|items| {
+        for (mode, item) in items {
+            item.set_enabled(control.can_select_mode(*mode));
+        }
+    });
+}
+
 pub struct TrayManager {
     _tray: TrayIcon,
     rx: Receiver<TrayAction>,
@@ -131,6 +147,14 @@ impl TrayManager {
         ])
         .ok()?;
 
+        MODE_ITEMS.set(vec![
+            (OperatingMode::Quiet, item_mode_quiet),
+            (OperatingMode::Balanced, item_mode_bal),
+            (OperatingMode::Performance, item_mode_perf),
+            (OperatingMode::Turbo, item_mode_turbo),
+        ]);
+        let control_menu = control.clone();
+
         let (tx, rx) = mpsc::channel::<TrayAction>();
 
         let tx_menu = tx.clone();
@@ -163,6 +187,8 @@ impl TrayManager {
         }));
 
         TrayIconEvent::set_event_handler(Some(move |event: TrayIconEvent| {
+            // Hovering or clicking the icon arrives here before its menu opens.
+            refresh_mode_items(&control_menu);
             if matches!(
                 event,
                 TrayIconEvent::Click {

@@ -364,6 +364,15 @@ impl OperatingModeSnapshot {
         }
         Ok(())
     }
+
+    /// The active mode, if it needs AC power but the laptop runs on battery.
+    /// Unknown readings never count as "on battery".
+    pub fn ac_mode_on_battery(&self) -> Option<OperatingMode> {
+        if self.status != EcHidStatus::Ready || self.ac_plugged != Some(false) {
+            return None;
+        }
+        self.current.filter(|mode| mode.requires_ac())
+    }
 }
 
 struct DeviceHandle(isize);
@@ -1139,5 +1148,30 @@ mod tests {
         // Full AC + battery >= 30% + sufficient adapter -> all 4 allowed
         snap.mode_limit_ok = Some(true);
         assert!(snap.can_select(OperatingMode::Turbo).is_ok());
+    }
+
+    #[test]
+    fn only_ac_modes_on_battery_need_a_fallback() {
+        let snap = |ac_plugged, current| OperatingModeSnapshot {
+            status: EcHidStatus::Ready,
+            capability: Some(5),
+            ac_plugged,
+            current,
+            ..Default::default()
+        };
+        use OperatingMode::*;
+        for mode in [Performance, Turbo] {
+            assert_eq!(snap(Some(false), Some(mode)).ac_mode_on_battery(), Some(mode));
+            assert_eq!(snap(Some(true), Some(mode)).ac_mode_on_battery(), None);
+            assert_eq!(snap(None, Some(mode)).ac_mode_on_battery(), None);
+        }
+        for mode in [Quiet, Balanced, Eco] {
+            assert_eq!(snap(Some(false), Some(mode)).ac_mode_on_battery(), None);
+        }
+        assert_eq!(snap(Some(false), None).ac_mode_on_battery(), None);
+
+        let mut unavailable = snap(Some(false), Some(Turbo));
+        unavailable.status = EcHidStatus::Unavailable("gone".into());
+        assert_eq!(unavailable.ac_mode_on_battery(), None);
     }
 }
