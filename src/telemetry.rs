@@ -20,6 +20,102 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 const MAX_HISTORY_SAMPLES: usize = 60;
 const CURVE_COOLDOWN: Duration = Duration::from_secs(3);
 const PDH_FMT_DOUBLE: u32 = 0x0000_0200;
+/// Consecutive polls without a CPU temperature before manual/curve fans go back to Auto.
+const MAX_CPU_TEMP_MISSES: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailsafeReason {
+    TooHot,
+    CpuSensorLost,
+    /// An earlier restore to Auto failed, so it must be tried again.
+    RestoreRetry,
+}
+
+/// Decides when manual/curve fan speeds must be handed back to the firmware (Auto).
+#[derive(Debug, Default)]
+struct FanFailsafe {
+    cpu_misses: u32,
+    restore_pending: bool,
+}
+
+impl FanFailsafe {
+    /// Call once per poll. `managed` is true while nitro-rs holds custom or curve speeds.
+    fn check(
+        &mut self,
+        managed: bool,
+        cpu_temp_c: Option<u32>,
+        gpu_temp_c: Option<u32>,
+    ) -> Option<FailsafeReason> {
+        if !managed {
+            self.reset();
+            return None;
+        }
+
+        // `None >= Some(limit)` is false, so a missing reading must be counted explicitly.
+        self.cpu_misses = match cpu_temp_c {
+            Some(_) => 0,
+            None => self.cpu_misses.saturating_add(1),
+        };
+
+        if cpu_temp_c.is_some_and(|t| t >= THERMAL_FAILSAFE_CPU_C)
+            || gpu_temp_c.is_some_and(|t| t >= THERMAL_FAILSAFE_GPU_C)
+        {
+            Some(FailsafeReason::TooHot)
+        } else if self.cpu_misses >= MAX_CPU_TEMP_MISSES {
+            Some(FailsafeReason::CpuSensorLost)
+        } else if self.restore_pending {
+            Some(FailsafeReason::RestoreRetry)
+        } else {
+            None
+        }
+    }
+
+    /// Records whether the restore to Auto worked. A failed one is retried on the next poll.
+    fn restore_attempted(&mut self, succeeded: bool) {
+        self.restore_pending = !succeeded;
+    }
+
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Temperatures that drive the fan curve, or `None` to hold the current speeds.
+///
+/// The CPU reading is required. The GPU reading may be missing for good reasons (GPU switched
+/// off), so its fan then follows the hotter of the CPU and the last known GPU temperature.
+fn curve_inputs(
+    cpu_temp_c: Option<u32>,
+    gpu_temp_c: Option<u32>,
+    last_gpu_temp_c: Option<u32>,
+) -> Option<(u32, u32)> {
+    let cpu = cpu_temp_c?;
+    let gpu = gpu_temp_c.unwrap_or_else(|| cpu.max(last_gpu_temp_c.unwrap_or(0)));
+    Some((cpu, gpu))
+}
+
+fn failsafe_message(
+    reason: FailsafeReason,
+    cpu_temp_c: Option<u32>,
+    gpu_temp_c: Option<u32>,
+    restore: &Result<String, String>,
+) -> String {
+    let fmt = |t: Option<u32>| t.map_or_else(|| "no reading".to_string(), |t| format!("{t}°C"));
+    let cause = match reason {
+        FailsafeReason::TooHot => "THERMAL FAILSAFE",
+        FailsafeReason::CpuSensorLost => "SENSOR FAILSAFE: CPU temperature lost",
+        FailsafeReason::RestoreRetry => "FAILSAFE: retrying restore to Auto",
+    };
+    let outcome = match restore {
+        Ok(_) => "Restored fans to Auto".to_string(),
+        Err(e) => format!("Could not restore fans to Auto, retrying ({e})"),
+    };
+    format!(
+        "{cause} (CPU {} / GPU {}) — {outcome}",
+        fmt(cpu_temp_c),
+        fmt(gpu_temp_c)
+    )
+}
 
 #[repr(C)]
 struct PdhFmtCountervalueDouble {
@@ -236,6 +332,8 @@ impl TelemetryHandle {
                 let mut last_action: Option<Result<String, String>> = None;
                 let mut mode_action: Option<Result<String, String>> = None;
                 let mut failsafe_alert: Option<String> = None;
+                let mut failsafe = FanFailsafe::default();
+                let mut last_gpu_temp: Option<u32> = None;
                 let mut exit_after_restore = false;
 
                 loop {
@@ -275,22 +373,23 @@ impl TelemetryHandle {
                         in_custom_mode = false;
                     }
 
-                    let cpu_hot = snap.acer.cpu_temp_c >= Some(THERMAL_FAILSAFE_CPU_C);
+                    let cpu_temp = snap.acer.cpu_temp_c;
                     let gpu_temp = snap.gpu.temp_c.or(snap.acer.gpu_temp_c);
-                    let gpu_hot = gpu_temp >= Some(THERMAL_FAILSAFE_GPU_C);
+                    last_gpu_temp = gpu_temp.or(last_gpu_temp);
                     let managed_custom = in_custom_mode || active_curve.is_some();
 
-                    if managed_custom && (cpu_hot || gpu_hot) {
+                    if let Some(reason) = failsafe.check(managed_custom, cpu_temp, gpu_temp) {
                         let res = wmi.set_fan_mode(FanMode::Auto);
-                        in_custom_mode = false;
+                        failsafe.restore_attempted(res.is_ok());
+                        // Still ours until Auto is really applied, so the next poll retries
+                        // and the Safe Exit Guard still runs.
+                        in_custom_mode = res.is_err();
                         active_curve = None;
                         last_curve_temp = None;
                         last_curve_applied = None;
                         last_curve_pct = None;
-                        failsafe_alert = Some(format!(
-                            "THERMAL FAILSAFE (CPU {:?}°C / GPU {:?}°C) — Restored fans to Auto ({res:?})",
-                            snap.acer.cpu_temp_c, gpu_temp
-                        ));
+                        failsafe_alert =
+                            Some(failsafe_message(reason, cpu_temp, gpu_temp, &res));
                         snap = collect_once(
                             &mut sys,
                             my_pid,
@@ -303,9 +402,10 @@ impl TelemetryHandle {
                             &model_badge,
                             cpu_clock.as_ref(),
                         );
-                    } else if let Some(ref curve) = active_curve {
-                        let cpu_t = snap.acer.cpu_temp_c.unwrap_or(50);
-                        let gpu_t = gpu_temp.unwrap_or(45);
+                    } else if let (Some(curve), Some((cpu_t, gpu_t))) = (
+                        active_curve.as_ref(),
+                        curve_inputs(cpu_temp, gpu_temp, last_gpu_temp),
+                    ) {
                         let hyst = curve.hysteresis_c as i32;
 
                         let temp_shifted = match last_curve_temp {
@@ -373,6 +473,7 @@ impl TelemetryHandle {
                             last_curve_pct = None;
                             let res = wmi.set_fan_mode(mode);
                             if res.is_ok() {
+                                failsafe.reset();
                                 in_custom_mode = matches!(mode, FanMode::Custom { .. });
                                 if !in_custom_mode {
                                     failsafe_alert = None;
@@ -391,6 +492,7 @@ impl TelemetryHandle {
                             last_curve_applied = None;
                             last_curve_pct = None;
                             failsafe_alert = None;
+                            failsafe.reset();
                             last_action = Some(Ok("Auto Fan Curve enabled".into()));
                         }
                         Ok(WorkerCmd::UpdateCurve(curve)) => {
@@ -651,4 +753,101 @@ fn detect_model_badge() -> String {
         }
     }
     "ACER NITRO".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failsafe_trips_at_temperature_limits() {
+        let mut fs = FanFailsafe::default();
+        assert_eq!(fs.check(true, Some(89), Some(84)), None);
+        assert_eq!(fs.check(true, Some(90), Some(50)), Some(FailsafeReason::TooHot));
+        assert_eq!(fs.check(true, Some(50), Some(85)), Some(FailsafeReason::TooHot));
+    }
+
+    #[test]
+    fn failsafe_trips_after_consecutive_missing_cpu_readings() {
+        let mut fs = FanFailsafe::default();
+        assert_eq!(fs.check(true, None, Some(50)), None);
+        assert_eq!(fs.check(true, None, Some(50)), None);
+        assert_eq!(
+            fs.check(true, None, Some(50)),
+            Some(FailsafeReason::CpuSensorLost)
+        );
+    }
+
+    #[test]
+    fn one_good_cpu_reading_restarts_the_miss_count() {
+        let mut fs = FanFailsafe::default();
+        for cpu in [None, None, Some(60), None, None] {
+            assert_eq!(fs.check(true, cpu, Some(50)), None);
+        }
+    }
+
+    #[test]
+    fn hot_gpu_trips_immediately_even_without_a_cpu_reading() {
+        let mut fs = FanFailsafe::default();
+        assert_eq!(fs.check(true, None, Some(85)), Some(FailsafeReason::TooHot));
+    }
+
+    #[test]
+    fn missing_gpu_reading_alone_does_not_trip() {
+        let mut fs = FanFailsafe::default();
+        for _ in 0..10 {
+            assert_eq!(fs.check(true, Some(60), None), None);
+        }
+    }
+
+    #[test]
+    fn failsafe_ignores_fans_it_does_not_manage() {
+        let mut fs = FanFailsafe::default();
+        for _ in 0..10 {
+            assert_eq!(fs.check(false, None, None), None);
+        }
+        // Misses seen while unmanaged must not count once control is taken.
+        assert_eq!(fs.check(true, None, None), None);
+        assert_eq!(fs.check(false, Some(99), Some(99)), None);
+    }
+
+    #[test]
+    fn failed_restore_is_retried_until_it_succeeds() {
+        let mut fs = FanFailsafe::default();
+        assert_eq!(fs.check(true, Some(95), None), Some(FailsafeReason::TooHot));
+        fs.restore_attempted(false);
+        // Temperature is fine again, but the fans were never handed back.
+        assert_eq!(
+            fs.check(true, Some(60), None),
+            Some(FailsafeReason::RestoreRetry)
+        );
+        fs.restore_attempted(true);
+        assert_eq!(fs.check(true, Some(60), None), None);
+    }
+
+    #[test]
+    fn curve_holds_speed_when_cpu_reading_is_missing() {
+        assert_eq!(curve_inputs(None, Some(70), Some(70)), None);
+        assert_eq!(curve_inputs(Some(88), Some(70), Some(65)), Some((88, 70)));
+    }
+
+    #[test]
+    fn missing_gpu_reading_never_assumes_a_cool_gpu() {
+        assert_eq!(curve_inputs(Some(60), None, None), Some((60, 60)));
+        assert_eq!(curve_inputs(Some(60), None, Some(80)), Some((60, 80)));
+        assert_eq!(curve_inputs(Some(75), None, Some(45)), Some((75, 75)));
+    }
+
+    #[test]
+    fn failsafe_message_reports_lost_sensor_and_failed_restore() {
+        let msg = failsafe_message(
+            FailsafeReason::CpuSensorLost,
+            None,
+            Some(70),
+            &Err("WMI down".into()),
+        );
+        assert!(msg.contains("CPU no reading / GPU 70°C"), "{msg}");
+        assert!(msg.contains("Could not restore fans to Auto"), "{msg}");
+        assert!(msg.contains("WMI down"), "{msg}");
+    }
 }

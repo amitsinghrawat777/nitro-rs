@@ -14,7 +14,7 @@ use acer_wmi::AcerWmiClient;
 use ec_hid::EcHidClient;
 use eframe::egui;
 
-pub const WINDOW_TITLE: &str = "nitro-rs v0.5.0";
+pub const WINDOW_TITLE: &str = concat!("nitro-rs v", env!("CARGO_PKG_VERSION"));
 
 extern "system" {
     fn FreeConsole() -> i32;
