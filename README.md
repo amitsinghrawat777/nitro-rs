@@ -8,6 +8,24 @@ Built with pure native Win32 APIs and `eframe`/`egui` (`glow`) — **zero Electr
 
 ---
 
+## Quick Install (No Coding Required)
+
+Prebuilt Windows x64 binaries are included in [`dist/`](dist/):
+
+### Option A — Portable (1-Click Run)
+1. Download **[`dist/nitro-rs.exe`](dist/nitro-rs.exe)** (single `3.74 MB` file — no installer or runtime needed).
+2. **Right-click `nitro-rs.exe` → Run as administrator** for full CPU temperature, fan RPM, and fan curve control *(double-clicking without admin still enables GPU telemetry and Quiet/Balanced/Performance/Turbo switching)*.
+
+### Option B — One-Click Windows Installer (Start Menu + Desktop Shortcut)
+1. Click **Code → Download ZIP** on GitHub and extract the folder.
+2. Open the **`dist`** folder and double-click **`Install-nitro-rs.bat`**.
+3. It installs `nitro-rs.exe` to `%LOCALAPPDATA%\Programs\nitro-rs`, creates **Start Menu** and **Desktop** shortcuts, and offers to launch it right away.
+4. To remove it later, run **`dist\Uninstall-nitro-rs.bat`**.
+
+> **Windows SmartScreen note:** Because `nitro-rs.exe` is an unsigned open-source binary, Windows Defender SmartScreen may show *"Windows protected your PC"* on first launch. Click **More info → Run anyway** (or verify the SHA-256 hash against [`dist/SHA256SUMS.txt`](dist/SHA256SUMS.txt) / build from source below).
+
+---
+
 ## Resource Usage vs. Acer NitroSense
 
 Measured live on an **Acer Nitro V 15 (`ANV15-52`, Core i5-13420H, RTX 5050 Laptop GPU, 16 GB RAM, Windows 11)**:
@@ -93,7 +111,7 @@ Measured live on an **Acer Nitro V 15 (`ANV15-52`, Core i5-13420H, RTX 5050 Lapt
 
 ### Build & Test
 ```powershell
-git clone https://github.com/<your-username>/nitro-rs.git
+git clone https://github.com/amitsinghrawat777/nitro-rs.git
 cd nitro-rs
 
 # Run unit tests (EC-HID protocol, safety guards, icon encoder)
@@ -169,6 +187,11 @@ nitro-rs/
 ├── Cargo.toml            # Minimal dependencies (eframe, nvml-wrapper, sysinfo, wmi, serde, tray-icon)
 ├── assets/
 │   └── dashboard-turbo.png
+├── dist/
+│   ├── nitro-rs.exe          # Prebuilt standalone Windows x64 release binary (~3.7 MB)
+│   ├── Install-nitro-rs.bat  # One-click installer (Start Menu + Desktop shortcuts)
+│   ├── Uninstall-nitro-rs.bat
+│   └── SHA256SUMS.txt        # SHA-256 checksum for nitro-rs.exe
 └── src/
     ├── main.rs           # Entry point, CLI flags (--probe, --once, --tray), window setup
     ├── ec_hid.rs         # Acer EC-HID v6.0 Operating Mode controller + Power Overlay sync
