@@ -14,7 +14,7 @@ if not exist "%SRC%" (
 )
 
 echo ============================================
-echo   nitro-rs v0.5.1 - Quick Windows Installer
+echo   nitro-rs v0.5.2 - Quick Windows Installer
 echo ============================================
 echo.
 echo Install folder: %INSTALL_DIR%

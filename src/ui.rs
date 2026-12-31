@@ -4405,7 +4405,9 @@ fn operating_mode_tile(
 
     let interact = ui.interact(resp.rect, id, Sense::click());
     if let Err(reason) = availability {
-        interact.clone().on_hover_text(reason);
+        interact
+            .on_hover_cursor(CursorIcon::NotAllowed)
+            .on_hover_text(reason);
         return false;
     }
 

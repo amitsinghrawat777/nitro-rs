@@ -29,7 +29,7 @@ fn main() {
     fs::write(&ico_path, &ico_bytes).expect("failed to write generated nitro-rs.ico");
 
     // 2. Write Win32 resource script with primary icon ID 1 and version metadata.
-    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.5.1".into());
+    let version = env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.5.2".into());
     let parts: Vec<u16> = version
         .split('.')
         .filter_map(|p| p.parse::<u16>().ok())
