@@ -5,7 +5,8 @@ use crate::autostart::{
 use crate::branding;
 use crate::checkup::{
     open_battery_usage, open_disk_cleanup, open_memory_diagnostic, open_storage_sense,
-    run_full_checkup, run_quick_cleanup, set_battery_calibration, CheckupReport,
+    run_full_checkup, run_quick_cleanup, set_battery_calibration, shell_run_as_admin,
+    CheckupReport,
 };
 use crate::config::{
     AppConfig, CurvePoint, FanCurveConfig, MAX_CURVE_FAN_PCT, MAX_CURVE_TEMP_C, MIN_CURVE_FAN_PCT,
@@ -17,7 +18,7 @@ use crate::personal::{
     set_sticky_keys, BluelightController, BluelightLevel, ChargeLimitState,
 };
 use crate::power_plan::{list_power_plans, set_active_power_plan, PowerPlan};
-use crate::telemetry::{TelemetryHandle, TelemetrySnapshot};
+use crate::telemetry::{TelemetryHandle, TelemetrySnapshot, MAX_HISTORY_SAMPLES};
 use crate::tray::{
     find_window_by_title, hide_window_native, show_window_native, TrayAction, TrayManager,
 };
@@ -42,7 +43,8 @@ const PLOT_BG: Color32 = Color32::from_rgb(11, 14, 20); // #0B0E14 chart canvas
 const BORDER: Color32 = Color32::from_rgb(38, 45, 61); // #262D3D hairline border
 const BORDER_SUBTLE: Color32 = Color32::from_rgb(29, 35, 48);
 const BORDER_BRIGHT: Color32 = Color32::from_rgb(64, 76, 102);
-const SPECULAR_TOP: Color32 = Color32::from_rgba_premultiplied(255, 255, 255, 14);
+// Premultiplied: RGB must already be scaled by alpha, or this paints solid white.
+const SPECULAR_TOP: Color32 = Color32::from_rgba_premultiplied(14, 14, 14, 14);
 const ACCENT: Color32 = Color32::from_rgb(239, 68, 68); // #EF4444 Nitro crimson
 const EMBER: Color32 = Color32::from_rgb(249, 115, 22); // #F97316 ember highlight
 const OK: Color32 = Color32::from_rgb(34, 197, 94); // #22C55E emerald healthy
@@ -50,7 +52,7 @@ const WARN: Color32 = Color32::from_rgb(245, 158, 11); // #F59E0B amber warning
 const CYAN: Color32 = Color32::from_rgb(56, 189, 248); // #38BDF8 cyan telemetry
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(243, 244, 246); // #F3F4F6
 const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184); // #94A3B8
-const TEXT_DIM: Color32 = Color32::from_rgb(100, 116, 139); // #64748B
+const TEXT_DIM: Color32 = Color32::from_rgb(128, 144, 168); // #8090A8 (readable on CARD at small sizes)
 
 // Disciplined 5-step type scale (keeps epaint glyph atlas lean and RAM ~105-115 MB)
 const T_XS: f32 = 10.5;
@@ -104,6 +106,7 @@ pub struct NitroApp {
     checkup_loaded: bool,
     cleanup_busy: Arc<AtomicBool>,
     cleanup_status: Arc<Mutex<Option<Result<String, String>>>>,
+    cleanup_confirm: bool,
     cal_confirm: bool,
     cal_busy: Arc<AtomicBool>,
     cal_status: Arc<Mutex<Option<Result<String, String>>>>,
@@ -174,6 +177,7 @@ impl NitroApp {
             checkup_loaded: false,
             cleanup_busy: Arc::new(AtomicBool::new(false)),
             cleanup_status: Arc::new(Mutex::new(None)),
+            cleanup_confirm: false,
             cal_confirm: false,
             cal_busy: Arc::new(AtomicBool::new(false)),
             cal_status: Arc::new(Mutex::new(None)),
@@ -304,7 +308,7 @@ impl eframe::App for NitroApp {
 
         if !self.is_hidden {
             self.render_header(ctx, &snap);
-            self.render_footer(ctx);
+            self.render_footer(ctx, &snap);
 
             egui::CentralPanel::default()
                 .frame(egui::Frame::NONE.fill(BG).inner_margin(Vec2::new(16.0, 14.0)))
@@ -315,6 +319,12 @@ impl eframe::App for NitroApp {
                             centered_container(ui, |ui| {
                                 if let Some(alert) = &snap.failsafe_alert {
                                     self.render_failsafe_banner(ui, alert);
+                                    ui.add_space(12.0);
+                                }
+                                if snap.acer.status == WmiStatus::NeedsAdmin
+                                    && self.active_tab != ActiveTab::Checkup
+                                {
+                                    self.render_admin_notice(ui);
                                     ui.add_space(12.0);
                                 }
 
@@ -375,15 +385,6 @@ impl NitroApp {
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
-
-                            // App RAM Pill (tabular monospace)
-                            let ram_text = format!("RAM {:>3.0} MB", snap.system.self_ram_mb);
-                            let ram_col = if snap.system.self_ram_mb <= 185.0 {
-                                OK
-                            } else {
-                                WARN
-                            };
-                            mono_pill(ui, &ram_text, ram_col);
 
                             if self.tray.is_some() {
                                 let hide_btn = egui::Button::new(
@@ -474,7 +475,7 @@ impl NitroApp {
             });
     }
 
-    fn render_footer(&mut self, ctx: &egui::Context) {
+    fn render_footer(&mut self, ctx: &egui::Context, snap: &TelemetrySnapshot) {
         let resp = egui::TopBottomPanel::bottom("nitro_footer")
             .frame(
                 egui::Frame::NONE
@@ -497,9 +498,10 @@ impl NitroApp {
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(
-                                RichText::new(
-                                    "Keep NitroSense installed as fallback until verified under load.",
-                                )
+                                RichText::new(format!(
+                                    "Using {:.0} MB  ·  Keep NitroSense installed as a fallback",
+                                    snap.system.self_ram_mb
+                                ))
                                 .size(T_SM)
                                 .color(TEXT_DIM),
                             );
@@ -520,27 +522,36 @@ impl NitroApp {
     }
 
     fn render_failsafe_banner(&mut self, ui: &mut egui::Ui, alert: &str) {
-        egui::Frame::NONE
-            .fill(ACCENT.gamma_multiply(0.16))
-            .stroke(Stroke::new(1.2_f32, ACCENT))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Vec2::new(14.0, 10.0))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    status_dot(ui, ACCENT);
-                    ui.label(RichText::new(alert).size(T_MD).strong().color(ACCENT));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let dismiss = egui::Button::new(
-                            RichText::new("Dismiss").size(T_SM).strong().color(Color32::WHITE),
-                        )
-                        .fill(ACCENT.gamma_multiply(0.32))
-                        .stroke(Stroke::new(1.0_f32, ACCENT));
-                        if ui.add(dismiss).clicked() {
-                            self.telemetry.dismiss_failsafe();
-                        }
-                    });
-                });
-            });
+        if notice_banner(ui, ACCENT, alert, None, "Dismiss") {
+            self.telemetry.dismiss_failsafe();
+        }
+    }
+
+    fn render_admin_notice(&mut self, ui: &mut egui::Ui) {
+        if notice_banner(
+            ui,
+            WARN,
+            "Running without administrator rights",
+            Some("CPU temperature, fan speeds, fan control and the charge limit need them."),
+            "Restart as administrator",
+        ) {
+            match relaunch_elevated() {
+                Ok(()) => {
+                    self.force_quit = true;
+                    if let Ok(mut bl) = self.bluelight.lock() {
+                        bl.restore();
+                    }
+                    self.telemetry.shutdown();
+                    self.tray = None;
+                    std::process::exit(0);
+                }
+                Err(e) => self.elevate_error = Some(e),
+            }
+        }
+        if let Some(err) = &self.elevate_error {
+            ui.add_space(4.0);
+            ui.label(RichText::new(err).size(T_SM).color(ACCENT));
+        }
     }
 
     fn render_dashboard(
@@ -558,7 +569,7 @@ impl NitroApp {
                 let (gpu_state_lbl, gpu_state_col) = thermal_badge(gpu_temp);
                 card_with_badge(
                     ui,
-                    "GPU · NVIDIA NVML",
+                    "GPU",
                     snap.gpu.name.as_deref().unwrap_or("Unavailable"),
                     gpu_state_lbl,
                     gpu_state_col,
@@ -587,7 +598,7 @@ impl NitroApp {
                                     _ => "— / — MHz".into(),
                                 };
                                 inset_kpi_tile(ui, "POWER DRAW", &pwr, TEXT_PRIMARY);
-                                inset_kpi_tile(ui, "CORE / MEM CLOCK", &clk, CYAN);
+                                inset_kpi_tile(ui, "CORE / MEM", &clk, CYAN);
                             });
                         });
 
@@ -628,7 +639,12 @@ impl NitroApp {
             },
             |ui| {
                 let cpu_temp = snap.acer.cpu_temp_c;
-                let (cpu_state_lbl, cpu_state_col) = thermal_badge(cpu_temp);
+                let needs_admin = snap.acer.status == WmiStatus::NeedsAdmin;
+                let (cpu_state_lbl, cpu_state_col) = if cpu_temp.is_none() && needs_admin {
+                    ("NEEDS ADMIN", WARN)
+                } else {
+                    thermal_badge(cpu_temp)
+                };
                 let cpu_sub = if snap.system.cpu_label.is_empty() {
                     "System Processor"
                 } else {
@@ -654,7 +670,12 @@ impl NitroApp {
                             let val = cpu_temp
                                 .map(|t| format!("{t}°"))
                                 .unwrap_or_else(|| "--".into());
-                            draw_radial_gauge(ui, &val, "CPU °C", norm, cpu_state_col);
+                            let gauge_col = if cpu_temp.is_some() {
+                                cpu_state_col
+                            } else {
+                                TEXT_DIM
+                            };
+                            draw_radial_gauge(ui, &val, "TEMP", norm, gauge_col);
 
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 6.0;
@@ -667,11 +688,13 @@ impl NitroApp {
                                     .acer
                                     .gpu_temp_c
                                     .map(|t| format!("{t} °C"))
-                                    .unwrap_or_else(|| "Admin WMI".into());
+                                    .unwrap_or_else(|| {
+                                        if needs_admin { "Needs admin" } else { "—" }.into()
+                                    });
                                 inset_kpi_tile(ui, "CPU CORE CLOCK", &cpu_clk, CYAN);
                                 inset_kpi_tile(
                                     ui,
-                                    "GPU SENSOR (WMI)",
+                                    "GPU TEMP (ACER)",
                                     &gpu_wmi,
                                     if snap.acer.gpu_temp_c.is_some() {
                                         TEXT_PRIMARY
@@ -715,26 +738,26 @@ impl NitroApp {
         ui.add_space(14.0);
 
         // 3. Live 60s Telemetry Graphs (with 14px gutter & interactive hover scrubber)
-        card(ui, "LIVE TELEMETRY · 60s WINDOW", CYAN, |ui| {
-            let cpu_temps: Vec<f32> = snap
+        card(ui, "LAST 60 SECONDS", CYAN, |ui| {
+            let cpu_temps: Vec<Option<f32>> = snap
                 .history
                 .iter()
-                .filter_map(|s| s.cpu_temp_c.map(|v| v as f32))
+                .map(|s| s.cpu_temp_c.map(|v| v as f32))
                 .collect();
-            let gpu_temps: Vec<f32> = snap
+            let gpu_temps: Vec<Option<f32>> = snap
                 .history
                 .iter()
-                .filter_map(|s| s.gpu_temp_c.map(|v| v as f32))
+                .map(|s| s.gpu_temp_c.map(|v| v as f32))
                 .collect();
-            let cpu_rpms: Vec<f32> = snap
+            let cpu_rpms: Vec<Option<f32>> = snap
                 .history
                 .iter()
-                .filter_map(|s| s.cpu_fan_rpm.map(|v| v as f32))
+                .map(|s| s.cpu_fan_rpm.map(|v| v as f32))
                 .collect();
-            let gpu_rpms: Vec<f32> = snap
+            let gpu_rpms: Vec<Option<f32>> = snap
                 .history
                 .iter()
-                .filter_map(|s| s.gpu_fan_rpm.map(|v| v as f32))
+                .map(|s| s.gpu_fan_rpm.map(|v| v as f32))
                 .collect();
 
             two_col_row(
@@ -751,14 +774,14 @@ impl NitroApp {
                         &[25.0, 50.0, 75.0, 100.0],
                         Some(85.0),
                         "°C",
-                        "Collecting thermal telemetry...",
+                        "Collecting temperatures...",
                     );
                 },
                 |ui| {
                     let empty_hint = if snap.acer.status == WmiStatus::NeedsAdmin {
-                        "Run as Administrator for live WMI fan RPM"
+                        "Fan speeds need administrator rights"
                     } else {
-                        "Waiting for WMI fan telemetry..."
+                        "Waiting for fan speeds..."
                     };
                     draw_telemetry_graph(
                         ui,
@@ -883,19 +906,10 @@ impl NitroApp {
         };
 
         let stripe_col = om.current.map(operating_mode_color).unwrap_or(ACCENT);
-        let subtitle = match om.version {
-            Some(v) => format!(
-                "EC-HID v{}.{} · Hardware power & thermal tables + Windows Power Overlay",
-                v >> 8,
-                v & 0xFF
-            ),
-            None => "Hardware power & thermal tables + Windows Power Overlay".into(),
-        };
-
         card_with_badge(
             ui,
-            "OPERATING MODE · ACER EC-HID",
-            &subtitle,
+            "OPERATING MODE",
+            "Sets CPU and GPU power limits and the matching Windows power mode",
             pwr_lbl,
             pwr_col,
             stripe_col,
@@ -1009,8 +1023,8 @@ impl NitroApp {
 
         card_with_badge(
             ui,
-            "FAN CONTROL · ACER WMI",
-            "30–100% clamped · 90°C/85°C failsafe · Auto on exit",
+            "FAN CONTROL",
+            "30–100% · returns to Auto at 90°C CPU or 85°C GPU, and when you quit",
             status_lbl,
             status_col,
             ACCENT,
@@ -1197,7 +1211,7 @@ impl NitroApp {
                                     }
                                     ui.label(
                                         RichText::new(
-                                            "Clamped 30–100% · safe fallback to Auto at 90°C CPU / 85°C GPU",
+                                            "Changes apply when you press the button.",
                                         )
                                         .size(T_XS)
                                         .color(TEXT_DIM),
@@ -1217,66 +1231,14 @@ impl NitroApp {
                     }
                 }
                 WmiStatus::NeedsAdmin => {
-                    egui::Frame::NONE
-                        .fill(WARN.gamma_multiply(0.08))
-                        .stroke(Stroke::new(1.0_f32, WARN.gamma_multiply(0.35)))
-                        .corner_radius(CornerRadius::same(9))
-                        .inner_margin(Vec2::new(12.0, 10.0))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                draw_shield_icon(ui, WARN);
-                                ui.label(
-                                    RichText::new(
-                                        "Administrator elevation required for AcerGamingFunction WMI",
-                                    )
-                                    .size(T_MD)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let elev_btn = egui::Button::new(
-                                        RichText::new("Relaunch as Administrator")
-                                            .size(T_SM)
-                                            .strong()
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(ACCENT.gamma_multiply(0.32))
-                                    .stroke(Stroke::new(1.0_f32, ACCENT));
-                                    if ui.add(elev_btn).clicked() {
-                                        match relaunch_elevated() {
-                                            Ok(()) => {
-                                                self.force_quit = true;
-                                                if let Ok(mut bl) = self.bluelight.lock() {
-                                                    bl.restore();
-                                                }
-                                                self.telemetry.shutdown();
-                                                self.tray = None;
-                                                std::process::exit(0);
-                                            }
-                                            Err(e) => self.elevate_error = Some(e),
-                                        }
-                                    }
-                                });
-                            });
-                            ui.add_space(4.0);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(
-                                        "NVML + CPU/RAM telemetry work unprivileged. Relaunch as Administrator for live CPU temp, fan RPMs, and fan control. You can still configure & save your 4-point curve below.",
-                                    )
-                                    .size(T_SM)
-                                    .color(TEXT_MUTED),
-                                )
-                                .wrap(),
-                            );
-                            if let Some(err) = &self.elevate_error {
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(err).size(T_SM).color(ACCENT));
-                            }
-                        });
-
-                    ui.add_space(12.0);
+                    ui.label(
+                        RichText::new(
+                            "Fan control needs administrator rights. You can edit and save the curve now, then turn on Curve after restarting.",
+                        )
+                        .size(T_SM)
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(10.0);
                     // Curve config preview (pure config.ini editing; zero WMI writes)
                     self.render_interactive_fan_curve(ui, snap, true);
                 }
@@ -1309,7 +1271,7 @@ impl NitroApp {
                 // Header row with quick presets
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("INTERACTIVE 4-POINT FAN CURVE")
+                        RichText::new("FAN CURVE")
                             .size(T_SM)
                             .strong()
                             .color(TEXT_PRIMARY),
@@ -1321,7 +1283,7 @@ impl NitroApp {
                         TEXT_MUTED,
                     );
                     if preview_only {
-                        badge_micro(ui, "Config Saved to config.ini", CYAN);
+                        badge_micro(ui, "Preview", CYAN);
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1660,93 +1622,23 @@ impl NitroApp {
 
                 // Synced Numeric Inputs Row (4 points + Hysteresis + Apply & Save)
                 let mut numeric_edited = false;
-                ui.horizontal_wrapped(|ui| {
-                    for (idx, pt) in self.config.curve.points.iter_mut().enumerate() {
-                        let pt_col = curve_spectrum_color(pt.temp_c as f32);
-                        egui::Frame::NONE
-                            .fill(CARD)
-                            .stroke(Stroke::new(1.0_f32, BORDER))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Vec2::new(7.0, 4.0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 4.0;
-                                    ui.label(
-                                        RichText::new(format!("P{}", idx + 1))
-                                            .size(T_XS)
-                                            .strong()
-                                            .monospace()
-                                            .color(pt_col),
-                                    );
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut pt.temp_c)
-                                                .range(MIN_CURVE_TEMP_C..=MAX_CURVE_TEMP_C)
-                                                .suffix("°C"),
-                                        )
-                                        .changed()
-                                    {
-                                        numeric_edited = true;
-                                    }
-                                    ui.label(
-                                        RichText::new("->")
-                                            .size(T_XS)
-                                            .monospace()
-                                            .color(TEXT_DIM),
-                                    );
-                                    if ui
-                                        .add(
-                                            egui::DragValue::new(&mut pt.fan_pct)
-                                                .range(MIN_CURVE_FAN_PCT..=MAX_CURVE_FAN_PCT)
-                                                .suffix("%"),
-                                        )
-                                        .changed()
-                                    {
-                                        numeric_edited = true;
-                                    }
-                                });
-                            });
-                    }
-
-                    egui::Frame::NONE
-                        .fill(CARD)
-                        .stroke(Stroke::new(1.0_f32, BORDER))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Vec2::new(7.0, 4.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                ui.label(RichText::new("Hyst").size(T_XS).color(TEXT_MUTED));
-                                if ui
-                                    .add(
-                                        egui::DragValue::new(&mut self.config.curve.hysteresis_c)
-                                            .range(1..=10)
-                                            .suffix("°C"),
-                                    )
-                                    .changed()
-                                {
-                                    numeric_edited = true;
-                                }
-                            });
+                // Boxes do not wrap by themselves, so narrow windows get a second row.
+                let one_row = ui.available_width() >= 830.0;
+                ui.scope(|ui| {
+                    // Same height as the inputs, which keeps every box on one baseline.
+                    ui.spacing_mut().interact_size.y = 26.0;
+                    ui.horizontal(|ui| {
+                        for (idx, pt) in self.config.curve.points.iter_mut().enumerate() {
+                            numeric_edited |= curve_point_input(ui, idx, pt);
+                        }
+                        if one_row {
+                            numeric_edited |= self.render_curve_actions(ui, preview_only);
+                        }
+                    });
+                    if !one_row {
+                        ui.horizontal(|ui| {
+                            numeric_edited |= self.render_curve_actions(ui, preview_only);
                         });
-
-                    let save_label = if preview_only {
-                        "Save Curve"
-                    } else {
-                        "Apply & Save Curve"
-                    };
-                    let save_btn = egui::Button::new(
-                        RichText::new(save_label)
-                            .size(T_SM)
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(CYAN.gamma_multiply(0.24))
-                    .stroke(Stroke::new(1.0_f32, CYAN.gamma_multiply(0.8)));
-                    if ui.add(save_btn).clicked() {
-                        self.config.curve = self.config.curve.normalized();
-                        let _ = self.config.save();
-                        self.telemetry.update_curve(self.config.curve.clone());
                     }
                 });
 
@@ -1754,6 +1646,39 @@ impl NitroApp {
                     let _ = self.config.save();
                 }
             });
+    }
+
+    /// Hysteresis input and save button. Returns true when the hysteresis was edited.
+    fn render_curve_actions(&mut self, ui: &mut egui::Ui, preview_only: bool) -> bool {
+        let edited = curve_input_box(ui, |ui| {
+            ui.label(RichText::new("Hyst").size(T_XS).color(TEXT_MUTED));
+            ui.add(
+                egui::DragValue::new(&mut self.config.curve.hysteresis_c)
+                    .range(1..=10)
+                    .suffix("°C"),
+            )
+            .changed()
+        });
+
+        let save_label = if preview_only {
+            "Save Curve"
+        } else {
+            "Apply & Save Curve"
+        };
+        let save_btn = egui::Button::new(
+            RichText::new(save_label)
+                .size(T_SM)
+                .strong()
+                .color(Color32::WHITE),
+        )
+        .fill(CYAN.gamma_multiply(0.24))
+        .stroke(Stroke::new(1.0_f32, CYAN.gamma_multiply(0.8)));
+        if ui.add(save_btn).clicked() {
+            self.config.curve = self.config.curve.normalized();
+            let _ = self.config.save();
+            self.telemetry.update_curve(self.config.curve.clone());
+        }
+        edited
     }
 
     fn render_personal(
@@ -1781,7 +1706,7 @@ impl NitroApp {
         card_with_badge(
             ui,
             "BATTERY & CHARGE",
-            "Acer BatteryControl WMI & live battery health telemetry",
+            "Charge limit and battery health",
             mode_lbl,
             mode_col,
             OK,
@@ -1896,7 +1821,7 @@ impl NitroApp {
                         |ui| {
                             if radio_option_card(
                                 ui,
-                                "Optimized Battery Charging (80%)",
+                                "Limit to 80%",
                                 Some("RECOMMENDED"),
                                 "Caps charge at 80% to preserve long-term lithium cell health while plugged in.",
                                 limit_state == ChargeLimitState::Optimized80,
@@ -1914,7 +1839,7 @@ impl NitroApp {
                         |ui| {
                             if radio_option_card(
                                 ui,
-                                "Full Battery Charging (100%)",
+                                "Full charge (100%)",
                                 None,
                                 "Charges to 100% capacity for maximum unplugged runtime and travel.",
                                 limit_state == ChargeLimitState::Full100,
@@ -1938,15 +1863,6 @@ impl NitroApp {
                         status_line(ui, res);
                     }
                 }
-
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new(
-                        "Power-off USB Charger can be mapped next via `nitro-rs.exe --probe`.",
-                    )
-                    .size(T_XS)
-                    .color(TEXT_DIM),
-                );
             },
         );
 
@@ -1972,8 +1888,8 @@ impl NitroApp {
 
                 card_with_badge(
                     ui,
-                    "SCREEN · BLUELIGHT SHIELD™",
-                    "Hardware color-matrix filter via Magnification.dll",
+                    "BLUELIGHT SHIELD",
+                    "Warms screen colors to reduce blue light",
                     bl_badge,
                     bl_col,
                     WARN,
@@ -2084,7 +2000,7 @@ impl NitroApp {
                     if toggle_switch(
                         ui,
                         &mut enabled,
-                        "Sticky Keys (press one key at a time for shortcuts)",
+                        "Sticky Keys (one key at a time)",
                         ACCENT,
                     ) {
                         match set_sticky_keys(enabled) {
@@ -2103,15 +2019,6 @@ impl NitroApp {
                         ui.add_space(6.0);
                         status_line(ui, res);
                     }
-
-                    ui.add_space(8.0);
-                    ui.label(
-                        RichText::new(
-                            "30s Backlight Timeout can be mapped next via `nitro-rs.exe --probe`.",
-                        )
-                        .size(T_XS)
-                        .color(TEXT_DIM),
-                    );
                 });
 
                 ui.add_space(14.0);
@@ -2152,14 +2059,9 @@ impl NitroApp {
         let busy = self.checkup_busy.load(Ordering::Relaxed);
 
         let health_pct = snap.battery.health_pct();
-        let (batt_lbl, batt_col) = match health_pct {
-            Some(h) if h < 60.0 => ("Replace", ACCENT),
-            Some(h) if h < 80.0 => ("Fair", WARN),
-            _ => match snap.battery.cycle_count {
-                Some(c) if c >= 500 => ("Fair", WARN),
-                _ => ("Good", OK),
-            },
-        };
+        let (batt_lbl, batt_col) = battery_status(health_pct, snap.battery.cycle_count);
+        let (ram_lbl, ram_status_col) =
+            ram_status(snap.system.ram_used_gb, snap.system.ram_total_gb);
         let disks_ok = !report.disks.is_empty()
             && report
                 .disks
@@ -2213,7 +2115,7 @@ impl NitroApp {
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         mono_pill(ui, &format!("SSD {ssd_lbl}"), ssd_col);
-                        mono_pill(ui, "RAM Good", OK);
+                        mono_pill(ui, &format!("RAM {ram_lbl}"), ram_status_col);
                         mono_pill(ui, &format!("Batt {batt_lbl}"), batt_col);
                     });
                 });
@@ -2360,9 +2262,9 @@ impl NitroApp {
                 card_with_badge(
                     ui,
                     "RAM CHECKUP",
-                    "Installed DIMM inventory & live memory pressure",
-                    "Good",
-                    OK,
+                    "Installed memory and current usage",
+                    ram_lbl,
+                    ram_status_col,
                     CYAN,
                     |ui| {
                         ui.set_min_height(186.0);
@@ -2397,9 +2299,9 @@ impl NitroApp {
                                 if report.ram_modules.is_empty() {
                                     ui.label(
                                         RichText::new(if busy {
-                                            "Querying SMBIOS memory banks..."
+                                            "Reading installed memory..."
                                         } else {
-                                            "Click Check to inspect installed DIMM modules."
+                                            "Click Check to list installed memory modules."
                                         })
                                         .size(T_SM)
                                         .color(TEXT_DIM),
@@ -2410,10 +2312,11 @@ impl NitroApp {
                                             ui,
                                             &m.bank,
                                             &format!(
-                                                "{:.0} GB @ {} MHz · {}",
-                                                m.capacity_gb, m.speed_mhz, m.manufacturer
+                                                "{:.0} GB @ {} MHz",
+                                                m.capacity_gb, m.speed_mhz
                                             ),
                                         );
+                                        mono_metric_row(ui, "Manufacturer", &m.manufacturer);
                                     }
                                 }
                             });
@@ -2446,7 +2349,7 @@ impl NitroApp {
         card_with_badge(
             ui,
             "STORAGE & SSD CHECKUP",
-            "NVMe SMART telemetry, volume capacity & shader-safe quick cleanup",
+            "Drive health, free space and cleanup",
             ssd_lbl,
             ssd_col,
             ssd_col,
@@ -2630,13 +2533,38 @@ impl NitroApp {
                                     )
                                     .fill(ACCENT.gamma_multiply(0.28))
                                     .stroke(Stroke::new(1.0_f32, ACCENT));
-                                    if ui.add_enabled(!cleanup_busy, qbtn).clicked() {
-                                        spawn_quick_cleanup(
-                                            Arc::clone(&self.checkup),
-                                            Arc::clone(&self.cleanup_status),
-                                            Arc::clone(&self.cleanup_busy),
-                                            ctx.clone(),
+                                    if self.cleanup_confirm {
+                                        ui.label(
+                                            RichText::new(
+                                                "Permanently delete these temp and cache files?",
+                                            )
+                                            .size(T_SM)
+                                            .color(TEXT_PRIMARY),
                                         );
+                                        let del_btn = egui::Button::new(
+                                            RichText::new("Delete files")
+                                                .size(T_SM)
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(ACCENT.gamma_multiply(0.28))
+                                        .stroke(Stroke::new(1.0_f32, ACCENT));
+                                        if ui.add(del_btn).clicked() {
+                                            self.cleanup_confirm = false;
+                                            spawn_quick_cleanup(
+                                                Arc::clone(&self.checkup),
+                                                Arc::clone(&self.cleanup_status),
+                                                Arc::clone(&self.cleanup_busy),
+                                                ctx.clone(),
+                                            );
+                                        }
+                                        if ui.add(subtle_btn("Cancel")).clicked() {
+                                            self.cleanup_confirm = false;
+                                        }
+                                        return;
+                                    }
+                                    if ui.add_enabled(!cleanup_busy, qbtn).clicked() {
+                                        self.cleanup_confirm = true;
                                     }
                                     if ui.add(subtle_btn("Disk Cleanup")).clicked() {
                                         self.checkup_action_err = open_disk_cleanup().err();
@@ -2878,6 +2806,27 @@ fn curve_spectrum_color(temp_c: f32) -> Color32 {
     }
 }
 
+fn battery_status(health_pct: Option<f32>, cycles: Option<u32>) -> (&'static str, Color32) {
+    match (health_pct, cycles) {
+        (None, None) => ("Unknown", TEXT_MUTED),
+        (Some(h), _) if h < 60.0 => ("Replace", ACCENT),
+        (Some(h), _) if h < 80.0 => ("Fair", WARN),
+        (_, Some(c)) if c >= 500 => ("Fair", WARN),
+        _ => ("Good", OK),
+    }
+}
+
+/// Describes current usage only: nitro-rs does not test memory for faults.
+fn ram_status(used_gb: f32, total_gb: f32) -> (&'static str, Color32) {
+    if total_gb <= 0.0 {
+        ("Unknown", TEXT_MUTED)
+    } else if used_gb / total_gb > 0.88 {
+        ("High usage", WARN)
+    } else {
+        ("Normal usage", OK)
+    }
+}
+
 fn detect_fan_ui_mode(snap: &TelemetrySnapshot) -> FanUiMode {
     if snap.curve_active {
         return FanUiMode::Curve;
@@ -2935,14 +2884,8 @@ fn render_live_status_strip(ui: &mut egui::Ui, snap: &TelemetrySnapshot) {
         mono(CYAN),
     );
 
-    egui::Frame::NONE
-        .fill(CARD)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(Vec2::new(9.0, 4.0))
-        .show(ui, |ui| {
-            ui.label(job);
-        });
+    let galley = ui.painter().layout_job(job);
+    paint_pill(ui, galley, CARD, BORDER, 7, Vec2::new(9.0, 6.0));
 }
 
 fn draw_radial_gauge(ui: &mut egui::Ui, value: &str, caption: &str, fraction: f32, color: Color32) {
@@ -3189,32 +3132,117 @@ fn card_with_badge(
     paint_card_top_sheen(ui, resp.response.rect);
 }
 
+/// Paints a pill sized to its text. (An `egui::Frame` stretches to the full row height when it
+/// sits in a right-to-left layout, which made badges look like buttons.)
+fn paint_pill(
+    ui: &mut egui::Ui,
+    galley: std::sync::Arc<egui::Galley>,
+    fill: Color32,
+    border: Color32,
+    radius: u8,
+    pad: Vec2,
+) {
+    let (rect, _) = ui.allocate_exact_size(galley.size() + pad * 2.0, Sense::hover());
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(radius),
+        fill,
+        Stroke::new(1.0_f32, border),
+        StrokeKind::Inside,
+    );
+    ui.painter().galley(rect.min + pad, galley, TEXT_PRIMARY);
+}
+
 fn badge_micro(ui: &mut egui::Ui, text: &str, color: Color32) {
-    egui::Frame::NONE
-        .fill(color.gamma_multiply(0.16))
-        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.55)))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Vec2::new(7.0, 2.0))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).size(T_XS).strong().color(color));
-        });
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), FontId::proportional(T_XS), color);
+    paint_pill(
+        ui,
+        galley,
+        color.gamma_multiply(0.16),
+        color.gamma_multiply(0.55),
+        5,
+        Vec2::new(7.0, 3.0),
+    );
 }
 
 fn mono_pill(ui: &mut egui::Ui, text: &str, color: Color32) {
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), FontId::monospace(T_XS), color);
+    paint_pill(
+        ui,
+        galley,
+        color.gamma_multiply(0.14),
+        color.gamma_multiply(0.48),
+        6,
+        Vec2::new(8.0, 4.0),
+    );
+}
+
+/// Full-width notice whose text wraps beside its button. Returns true when the button is clicked.
+fn notice_banner(
+    ui: &mut egui::Ui,
+    color: Color32,
+    title: &str,
+    detail: Option<&str>,
+    button: &str,
+) -> bool {
+    let mut clicked = false;
     egui::Frame::NONE
-        .fill(color.gamma_multiply(0.14))
-        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.48)))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Vec2::new(8.0, 3.0))
+        .fill(color.gamma_multiply(0.12))
+        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.7)))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Vec2::new(14.0, 10.0))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(text)
-                    .size(T_XS)
-                    .strong()
-                    .monospace()
-                    .color(color),
-            );
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let btn_text = ui.painter().layout_no_wrap(
+                    button.to_owned(),
+                    FontId::proportional(T_SM),
+                    Color32::WHITE,
+                );
+                let btn_w = btn_text.size().x + ui.spacing().button_padding.x * 2.0;
+                let text_w =
+                    (ui.available_width() - btn_w - ui.spacing().item_spacing.x * 2.0 - 9.0)
+                        .max(80.0);
+                // Measured up front so the dot, text and button share one vertical centre.
+                let title = ui.painter().layout(
+                    title.to_owned(),
+                    FontId::proportional(T_MD),
+                    color,
+                    text_w,
+                );
+                let detail = detail.map(|d| {
+                    ui.painter()
+                        .layout(d.to_owned(), FontId::proportional(T_SM), TEXT_MUTED, text_w)
+                });
+                let detail_h = detail.as_ref().map_or(0.0, |d| d.size().y + 2.0);
+                let title_h = title.size().y;
+                let text_h = title_h + detail_h;
+                ui.set_min_height(text_h.max(ui.spacing().interact_size.y));
+                status_dot(ui, color);
+                let (rect, _) =
+                    ui.allocate_exact_size(Vec2::new(text_w, text_h), Sense::hover());
+                ui.painter().galley(rect.min, title, color);
+                if let Some(detail) = detail {
+                    let pos = rect.min + Vec2::new(0.0, title_h + 2.0);
+                    ui.painter().galley(pos, detail, TEXT_MUTED);
+                }
+
+                let btn = egui::Button::new(
+                    RichText::new(button)
+                        .size(T_SM)
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .fill(color.gamma_multiply(0.32))
+                .stroke(Stroke::new(1.0_f32, color));
+                clicked = ui.add(btn).clicked();
+            });
         });
+    clicked
 }
 
 fn mono_metric_row(ui: &mut egui::Ui, label: &str, value: &str) {
@@ -3284,6 +3312,48 @@ fn thin_metric_bar(ui: &mut egui::Ui, label: &str, readout: &str, fraction: f32,
             Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(10, 12, 16, 110)),
         );
     }
+}
+
+fn curve_input_box(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui) -> bool) -> bool {
+    egui::Frame::NONE
+        .fill(CARD)
+        .stroke(Stroke::new(1.0_f32, BORDER))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Vec2::new(7.0, 4.0))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                add_contents(ui)
+            })
+            .inner
+        })
+        .inner
+}
+
+/// Temperature and fan speed inputs for one curve point. Returns true when either was edited.
+fn curve_point_input(ui: &mut egui::Ui, idx: usize, pt: &mut CurvePoint) -> bool {
+    let col = curve_spectrum_color(pt.temp_c as f32);
+    curve_input_box(ui, |ui| {
+        ui.label(
+            RichText::new(format!("P{}", idx + 1))
+                .size(T_XS)
+                .strong()
+                .monospace()
+                .color(col),
+        );
+        let temp = ui.add(
+            egui::DragValue::new(&mut pt.temp_c)
+                .range(MIN_CURVE_TEMP_C..=MAX_CURVE_TEMP_C)
+                .suffix("°C"),
+        );
+        ui.label(RichText::new("->").size(T_XS).monospace().color(TEXT_DIM));
+        let fan = ui.add(
+            egui::DragValue::new(&mut pt.fan_pct)
+                .range(MIN_CURVE_FAN_PCT..=MAX_CURVE_FAN_PCT)
+                .suffix("%"),
+        );
+        temp.changed() || fan.changed()
+    })
 }
 
 fn custom_fan_slider(
@@ -3695,8 +3765,8 @@ fn status_line(ui: &mut egui::Ui, res: &Result<String, String>) {
 fn draw_telemetry_graph(
     ui: &mut egui::Ui,
     title: &str,
-    s1: (&str, &[f32], Color32),
-    s2: (&str, &[f32], Color32),
+    s1: (&str, &[Option<f32>], Color32),
+    s2: (&str, &[Option<f32>], Color32),
     min_y: f32,
     max_y: f32,
     grid_ticks: &[f32],
@@ -3798,7 +3868,7 @@ fn draw_telemetry_graph(
         TEXT_DIM,
     );
 
-    let has_any = s1.1.len() >= 2 || s2.1.len() >= 2;
+    let has_any = s1.1.iter().chain(s2.1).any(Option::is_some);
     if !has_any {
         painter.text(
             plot.center(),
@@ -3810,30 +3880,32 @@ fn draw_telemetry_graph(
         return;
     }
 
-    let sample_to_pos = |idx: usize, len: usize, val: f32| -> Pos2 {
-        let n = (len.saturating_sub(1)).max(1) as f32;
-        let x = plot.left() + (idx as f32 / n) * plot.width();
+    let slot_to_pos = |slot: usize, val: f32| -> Pos2 {
+        let x = plot.left() + slot as f32 / (MAX_HISTORY_SAMPLES - 1) as f32 * plot.width();
         let norm = ((val - min_y) / span).clamp(0.0, 1.0);
-        let y = plot.bottom() - norm * plot.height();
-        Pos2::new(x, y)
+        Pos2::new(x, plot.bottom() - norm * plot.height())
     };
 
-    // Plot both series with translucent area fill + crisp sparkline + live tip dot
+    // Plot both series with translucent area fill + crisp sparkline, broken at missing readings
     for (samples, color) in [(s2.1, s2.2), (s1.1, s1.2)] {
-        if samples.len() >= 2 {
-            let pts: Vec<Pos2> = samples
+        for segment in chart_segments(samples) {
+            let pts: Vec<Pos2> = segment
                 .iter()
-                .enumerate()
-                .map(|(i, &val)| sample_to_pos(i, samples.len(), val))
+                .map(|&(slot, val)| slot_to_pos(slot, val))
                 .collect();
-
-            paint_area_fill(&painter, &pts, plot.bottom(), color, 44, 3);
-            painter.add(Shape::line(pts.clone(), Stroke::new(2.0_f32, color)));
-
-            if let Some(&last) = pts.last() {
-                painter.circle_filled(last, 5.2, color.gamma_multiply(0.28));
-                painter.circle_filled(last, 2.8, color);
+            if pts.len() >= 2 {
+                paint_area_fill(&painter, &pts, plot.bottom(), color, 44, 3);
+                painter.add(Shape::line(pts, Stroke::new(2.0_f32, color)));
+            } else if let Some(&dot) = pts.first() {
+                painter.circle_filled(dot, 1.6, color);
             }
+        }
+
+        // Live tip dot, only while the latest reading exists
+        if let Some(&Some(val)) = samples.last() {
+            let tip = slot_to_pos(MAX_HISTORY_SAMPLES - 1, val);
+            painter.circle_filled(tip, 5.2, color.gamma_multiply(0.28));
+            painter.circle_filled(tip, 2.8, color);
         }
     }
 
@@ -3848,30 +3920,22 @@ fn draw_telemetry_graph(
                 Stroke::new(1.0_f32, BORDER_BRIGHT),
             );
 
-            let pick = |samples: &[f32]| -> Option<(usize, f32)> {
-                if samples.len() < 2 {
-                    return None;
+            let slot = (t_norm * (MAX_HISTORY_SAMPLES - 1) as f32).round() as usize;
+            let p1 = sample_at_slot(s1.1, slot);
+            let p2 = sample_at_slot(s2.1, slot);
+
+            for (value, color) in [(p1, s1.2), (p2, s2.2)] {
+                if let Some(v) = value {
+                    painter.circle(
+                        slot_to_pos(slot, v),
+                        4.2,
+                        PLOT_BG,
+                        Stroke::new(2.0_f32, color),
+                    );
                 }
-                let idx = (t_norm * (samples.len() - 1) as f32)
-                    .round()
-                    .clamp(0.0, (samples.len() - 1) as f32) as usize;
-                Some((idx, samples[idx]))
-            };
-
-            let p1 = pick(s1.1);
-            let p2 = pick(s2.1);
-
-            if let Some((i, v)) = p1 {
-                let pos = sample_to_pos(i, s1.1.len(), v);
-                painter.circle(pos, 4.2, PLOT_BG, Stroke::new(2.0_f32, s1.2));
-            }
-            if let Some((i, v)) = p2 {
-                let pos = sample_to_pos(i, s2.1.len(), v);
-                painter.circle(pos, 4.2, PLOT_BG, Stroke::new(2.0_f32, s2.2));
             }
 
-            let max_len = s1.1.len().max(s2.1.len());
-            let ago = (((1.0 - t_norm) * max_len.saturating_sub(1) as f32).round()) as usize;
+            let ago = MAX_HISTORY_SAMPLES - 1 - slot;
             let time_tag = if ago == 0 {
                 "Now".to_string()
             } else {
@@ -3879,10 +3943,10 @@ fn draw_telemetry_graph(
             };
 
             let mut parts = vec![time_tag];
-            if let Some((_, v)) = p1 {
+            if let Some(v) = p1 {
                 parts.push(format!("{} {:.0}{}", s1.0, v, if unit == "RPM" { "" } else { unit }));
             }
-            if let Some((_, v)) = p2 {
+            if let Some(v) = p2 {
                 parts.push(format!("{} {:.0}{}", s2.0, v, if unit == "RPM" { "" } else { unit }));
             }
             let hud_txt = parts.join(" · ");
@@ -3910,10 +3974,40 @@ fn draw_telemetry_graph(
     }
 }
 
-fn legend_stat_pill(ui: &mut egui::Ui, name: &str, samples: &[f32], color: Color32, unit: &str) {
-    let stats = if let Some(&cur) = samples.last() {
-        let min = samples.iter().copied().fold(f32::INFINITY, f32::min);
-        let max = samples.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+/// Splits a series into runs of consecutive readings as `(slot, value)`. The newest sample always
+/// sits in the last slot, so a short history starts partway across instead of being stretched.
+fn chart_segments(samples: &[Option<f32>]) -> Vec<Vec<(usize, f32)>> {
+    let offset = MAX_HISTORY_SAMPLES.saturating_sub(samples.len());
+    let mut segments: Vec<Vec<(usize, f32)>> = Vec::new();
+    let mut in_run = false;
+    for (i, sample) in samples.iter().enumerate() {
+        match (sample, segments.last_mut()) {
+            (Some(v), Some(run)) if in_run => run.push((offset + i, *v)),
+            (Some(v), _) => segments.push(vec![(offset + i, *v)]),
+            (None, _) => {}
+        }
+        in_run = sample.is_some();
+    }
+    segments
+}
+
+fn sample_at_slot(samples: &[Option<f32>], slot: usize) -> Option<f32> {
+    let offset = MAX_HISTORY_SAMPLES.saturating_sub(samples.len());
+    samples.get(slot.checked_sub(offset)?).copied().flatten()
+}
+
+fn legend_stat_pill(
+    ui: &mut egui::Ui,
+    name: &str,
+    samples: &[Option<f32>],
+    color: Color32,
+    unit: &str,
+) {
+    // The latest sample only: an older reading must not look current after a sensor drops out.
+    let stats = if let Some(&Some(cur)) = samples.last() {
+        let known = samples.iter().copied().flatten();
+        let min = known.clone().fold(f32::INFINITY, f32::min);
+        let max = known.fold(f32::NEG_INFINITY, f32::max);
         if unit == "RPM" {
             format!("{name} {cur:.0} ({min:.0}–{max:.0})")
         } else {
@@ -3943,14 +4037,15 @@ fn legend_stat_pill(ui: &mut egui::Ui, name: &str, samples: &[f32], color: Color
         },
     );
 
-    egui::Frame::NONE
-        .fill(CARD_ELEVATED)
-        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.45)))
-        .corner_radius(CornerRadius::same(5))
-        .inner_margin(Vec2::new(6.0, 2.0))
-        .show(ui, |ui| {
-            ui.label(job);
-        });
+    let galley = ui.painter().layout_job(job);
+    paint_pill(
+        ui,
+        galley,
+        CARD_ELEVATED,
+        color.gamma_multiply(0.45),
+        5,
+        Vec2::new(6.0, 3.0),
+    );
 }
 
 fn paint_dashed_line_h(painter: &egui::Painter, x0: f32, x1: f32, y: f32, stroke: Stroke) {
@@ -4331,11 +4426,62 @@ fn draw_operating_mode_icon(
 
 fn relaunch_elevated() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("Failed to locate exe: {e}"))?;
-    let exe_str = exe.to_string_lossy().replace('\'', "''");
-    let cmd = format!("Start-Process -FilePath '{exe_str}' -Verb RunAs");
-    std::process::Command::new("powershell")
-        .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
-        .spawn()
-        .map_err(|e| format!("Failed to elevate: {e}"))?;
-    Ok(())
+    shell_run_as_admin(&exe.to_string_lossy())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LAST: usize = MAX_HISTORY_SAMPLES - 1;
+
+    #[test]
+    fn short_history_is_aligned_to_now() {
+        let segs = chart_segments(&[Some(50.0), Some(51.0)]);
+        assert_eq!(segs, vec![vec![(LAST - 1, 50.0), (LAST, 51.0)]]);
+    }
+
+    #[test]
+    fn missing_readings_break_the_line() {
+        let segs = chart_segments(&[None, Some(50.0), None, None, Some(60.0), Some(61.0), None]);
+        assert_eq!(
+            segs,
+            vec![
+                vec![(LAST - 5, 50.0)],
+                vec![(LAST - 2, 60.0), (LAST - 1, 61.0)]
+            ]
+        );
+        assert!(chart_segments(&[None, None]).is_empty());
+        assert!(chart_segments(&[]).is_empty());
+    }
+
+    #[test]
+    fn full_history_fills_every_slot() {
+        let samples = vec![Some(40.0); MAX_HISTORY_SAMPLES];
+        let segs = chart_segments(&samples);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].first(), Some(&(0, 40.0)));
+        assert_eq!(segs[0].last(), Some(&(LAST, 40.0)));
+    }
+
+    #[test]
+    fn hover_lookup_matches_the_drawn_slots() {
+        let samples = [Some(50.0), None, Some(52.0)];
+        assert_eq!(sample_at_slot(&samples, LAST), Some(52.0));
+        assert_eq!(sample_at_slot(&samples, LAST - 1), None);
+        assert_eq!(sample_at_slot(&samples, LAST - 2), Some(50.0));
+        assert_eq!(sample_at_slot(&samples, 0), None);
+    }
+
+    #[test]
+    fn health_labels_do_not_claim_good_without_data() {
+        assert_eq!(battery_status(None, None).0, "Unknown");
+        assert_eq!(battery_status(Some(97.0), Some(177)).0, "Good");
+        assert_eq!(battery_status(Some(75.0), None).0, "Fair");
+        assert_eq!(battery_status(Some(50.0), None).0, "Replace");
+        assert_eq!(battery_status(None, Some(600)).0, "Fair");
+        assert_eq!(ram_status(0.0, 0.0).0, "Unknown");
+        assert_eq!(ram_status(8.0, 16.0).0, "Normal usage");
+        assert_eq!(ram_status(15.0, 16.0).0, "High usage");
+    }
 }

@@ -5,11 +5,11 @@
 //! 1. System Tray icon (`32x32` RGBA via `tray_icon::Icon::from_rgba`)
 //! 2. Window Titlebar & Taskbar icon (`64x64` RGBA via `egui::IconData`)
 //! 3. Windows `.exe` / Start Menu `.ico` (`16, 32, 48, 64, 256` via `build.rs` + `branding_icon.rs`)
-//! 4. In-App vector `egui::Painter` header emblem (`draw_header_emblem`)
+//! 4. In-app header emblem, cached as a texture (`draw_header_emblem`)
 
 include!("branding_icon.rs");
 
-use eframe::egui::{self, Color32, CornerRadius, Mesh, Pos2, Shape, Stroke, StrokeKind, Vec2};
+use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
 use std::sync::Arc;
 
 /// Returns the high-DPI `32x32` RGBA icon for the Windows system tray.
@@ -29,80 +29,47 @@ pub fn window_icon() -> Arc<egui::IconData> {
     })
 }
 
-/// Renders the crisp vector Nitro-RS emblem directly with `egui::Painter` using the exact
-/// normalized coordinates and crimson-to-ember gradient defined in `branding_icon.rs`.
+/// Draws the emblem in the header from the same anti-aliased raster as the window and tray icons.
+///
+/// It is rendered at the exact physical pixel size, so it is never scaled. The texture is cached
+/// and only rebuilt when that size changes, for example on a monitor with different scaling.
 pub fn draw_header_emblem(ui: &mut egui::Ui, size: f32) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
     if !ui.is_rect_visible(rect) {
         return response;
     }
 
-    let painter = ui.painter_at(rect);
+    let ppp = ui.ctx().pixels_per_point();
+    let px = (size * ppp).round().max(1.0) as u32;
+    let cache_id = egui::Id::new("header_emblem_texture");
+    let cached = ui
+        .ctx()
+        .data(|d| d.get_temp::<egui::TextureHandle>(cache_id))
+        .filter(|t| t.size()[0] == px as usize);
+    let texture = cached.unwrap_or_else(|| {
+        let image = egui::ColorImage::from_rgba_unmultiplied(
+            [px as usize, px as usize],
+            &render_emblem_rgba(px),
+        );
+        let texture = ui
+            .ctx()
+            .load_texture("header_emblem", image, egui::TextureOptions::LINEAR);
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(cache_id, texture.clone()));
+        texture
+    });
 
-    // Outer squircle mapped directly from normalized extent.
-    let margin = rect.width() * (0.5 - SQUIRCLE_HALF_EXTENT);
-    let box_rect = rect.shrink(margin);
-    let rounding = CornerRadius::same((rect.width() * SQUIRCLE_CORNER_RADIUS).round() as u8);
-    let border_w = (rect.width() * SQUIRCLE_BORDER_WIDTH).max(1.25);
-
-    // 1. Dark obsidian squircle fill + subtle top bevel sheen + crimson ambient glow + crimson border.
-    painter.rect(
-        box_rect,
-        rounding,
-        Color32::from_rgb(13, 15, 20),
-        Stroke::new(border_w, Color32::from_rgb(239, 68, 68)),
-        StrokeKind::Inside,
+    // Start on a whole pixel, otherwise linear filtering would blur the edges.
+    let min = Pos2::new(
+        (rect.left() * ppp).round() / ppp,
+        (rect.top() * ppp).round() / ppp,
     );
-
-    // Subtle upper-left specular highlight inside the squircle to match the rasterized icon sheen.
-    let inner_box = box_rect.shrink(border_w + 0.5);
-    let inner_round = CornerRadius::same((rect.width() * SQUIRCLE_CORNER_RADIUS * 0.82).round() as u8);
-    painter.rect_stroke(
-        inner_box,
-        inner_round,
-        Stroke::new(0.75_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
-        StrokeKind::Inside,
+    ui.painter().image(
+        texture.id(),
+        Rect::from_min_size(min, Vec2::splat(px as f32 / ppp)),
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        Color32::WHITE,
     );
-
-    // Soft layered crimson backlight behind the "N" center.
-    let glow_center = Pos2::new(
-        rect.left() + rect.width() * 0.50,
-        rect.top() + rect.height() * 0.48,
-    );
-    painter.circle_filled(
-        glow_center,
-        rect.width() * 0.34,
-        Color32::from_rgba_unmultiplied(239, 68, 68, 16),
-    );
-    painter.circle_filled(
-        glow_center,
-        rect.width() * 0.21,
-        Color32::from_rgba_unmultiplied(249, 115, 22, 22),
-    );
-
-    // 2. Vector crimson-to-ember "N" using a per-vertex shaded Mesh for smooth gradients.
-    let mut mesh = Mesh::default();
-    let push_quad = |mesh: &mut Mesh, quad: &[(f32, f32); 4], is_diag: bool| {
-        let base_idx = mesh.vertices.len() as u32;
-        for &(u, v) in quad {
-            let pos = Pos2::new(rect.left() + u * rect.width(), rect.top() + v * rect.height());
-            let rgb = n_gradient_rgb(u, v, is_diag);
-            let col = Color32::from_rgb(
-                rgb[0].round().clamp(0.0, 255.0) as u8,
-                rgb[1].round().clamp(0.0, 255.0) as u8,
-                rgb[2].round().clamp(0.0, 255.0) as u8,
-            );
-            mesh.colored_vertex(pos, col);
-        }
-        mesh.add_triangle(base_idx, base_idx + 1, base_idx + 2);
-        mesh.add_triangle(base_idx, base_idx + 2, base_idx + 3);
-    };
-
-    push_quad(&mut mesh, &N_LEFT_LEG, false);
-    push_quad(&mut mesh, &N_RIGHT_LEG, false);
-    push_quad(&mut mesh, &N_DIAGONAL, true);
-
-    painter.add(Shape::mesh(mesh));
     response
 }
 

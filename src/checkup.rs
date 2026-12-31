@@ -287,10 +287,11 @@ extern "system" {
     ) -> isize;
 }
 
-pub fn shell_open(target: &str) -> Result<(), String> {
-    let op: Vec<u16> = "open\0".encode_utf16().collect();
+/// Returns the raw ShellExecuteW code. Anything above 32 means success.
+fn shell_execute(verb: &str, target: &str) -> isize {
+    let op: Vec<u16> = verb.encode_utf16().chain(std::iter::once(0)).collect();
     let file: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
-    let res = unsafe {
+    unsafe {
         ShellExecuteW(
             0,
             op.as_ptr(),
@@ -299,11 +300,23 @@ pub fn shell_open(target: &str) -> Result<(), String> {
             std::ptr::null(),
             1, // SW_SHOWNORMAL
         )
-    };
-    if res > 32 {
-        Ok(())
-    } else {
-        Err(format!("Failed to open {target} (ShellExecuteW code {res})"))
+    }
+}
+
+pub fn shell_open(target: &str) -> Result<(), String> {
+    match shell_execute("open", target) {
+        res if res > 32 => Ok(()),
+        res => Err(format!("Failed to open {target} (ShellExecuteW code {res})")),
+    }
+}
+
+/// Starts `exe` elevated. Waits for the UAC prompt, so declining it is reported as an error.
+pub fn shell_run_as_admin(exe: &str) -> Result<(), String> {
+    const SE_ERR_ACCESSDENIED: isize = 5;
+    match shell_execute("runas", exe) {
+        res if res > 32 => Ok(()),
+        SE_ERR_ACCESSDENIED => Err("Administrator access was declined.".into()),
+        res => Err(format!("Could not restart as administrator (code {res})")),
     }
 }
 
