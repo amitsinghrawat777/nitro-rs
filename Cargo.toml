@@ -1,0 +1,21 @@
+[package]
+name = "nitro-rs"
+version = "0.5.0"
+edition = "2021"
+license = "MIT"
+description = "Lightweight native Rust hardware monitor, fan curve, and operating mode controller for Acer Nitro laptops"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["default_fonts", "glow"] }
+nvml-wrapper = "0.10"
+sysinfo = { version = "0.33", default-features = false, features = ["system"] }
+wmi = "0.14"
+serde = { version = "1", features = ["derive"] }
+tray-icon = "0.20"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
