@@ -18,9 +18,11 @@ use crate::personal::{
     set_sticky_keys, BluelightController, BluelightLevel, ChargeLimitState,
 };
 use crate::power_plan::{list_power_plans, set_active_power_plan, PowerPlan};
+use crate::single_instance::{Instance, InstanceRequest};
 use crate::telemetry::{TelemetryHandle, TelemetrySnapshot, MAX_HISTORY_SAMPLES};
 use crate::tray::{
-    find_window_by_title, hide_window_native, show_window_native, TrayAction, TrayManager,
+    find_window_by_title, hide_window_native, request_quit, request_show, show_window_native,
+    TrayAction, TrayManager,
 };
 use eframe::egui::{
     self, text::LayoutJob, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Layout,
@@ -29,6 +31,7 @@ use eframe::egui::{
 };
 use std::sync::{
     atomic::{AtomicBool, AtomicIsize, Ordering},
+    mpsc::{self, Receiver},
     Arc, Mutex,
 };
 use std::time::Duration;
@@ -113,10 +116,16 @@ pub struct NitroApp {
     checkup_action_err: Option<String>,
     hwnd: Arc<AtomicIsize>,
     tray: Option<TrayManager>,
+    /// Requests from later launches of nitro-rs.
+    instance_rx: Receiver<TrayAction>,
 }
 
 impl NitroApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        start_hidden: bool,
+        instance: Instance,
+    ) -> Self {
         apply_nitro_theme(&cc.egui_ctx);
 
         let config = AppConfig::load();
@@ -134,6 +143,20 @@ impl NitroApp {
             Arc::clone(&bluelight),
         );
         let is_hidden = start_hidden && tray.is_some();
+
+        let (instance_tx, instance_rx) = mpsc::channel();
+        instance.listen({
+            let ctx = cc.egui_ctx.clone();
+            let hwnd = Arc::clone(&hwnd);
+            let bluelight = Arc::clone(&bluelight);
+            let control = telemetry.control();
+            move |request| match request {
+                InstanceRequest::Show => request_show(&instance_tx, &ctx, &hwnd),
+                InstanceRequest::Quit => {
+                    request_quit(&instance_tx, &ctx, &hwnd, &bluelight, &control)
+                }
+            }
+        });
 
         let charge_limit = Arc::new(Mutex::new(ChargeLimitState::Unknown));
         let charge_status = Arc::new(Mutex::new(None));
@@ -184,6 +207,7 @@ impl NitroApp {
             checkup_action_err: None,
             hwnd,
             tray,
+            instance_rx,
         }
     }
 
@@ -272,16 +296,19 @@ impl eframe::App for NitroApp {
             .as_ref()
             .map(|t| t.poll_events())
             .unwrap_or_default();
-        for action in actions {
+        let requested: Vec<TrayAction> = self.instance_rx.try_iter().collect();
+        for action in actions.into_iter().chain(requested) {
             match action {
                 TrayAction::Show => self.restore_from_tray(ctx),
                 TrayAction::Quit => {
                     self.force_quit = true;
+                    // First, because the telemetry thread may end the process at any moment now,
+                    // which would leave a dead icon in the tray.
+                    self.tray = None;
                     if let Ok(mut bl) = self.bluelight.lock() {
                         bl.restore();
                     }
                     self.telemetry.shutdown();
-                    self.tray = None;
                     std::process::exit(0);
                 }
             }
@@ -538,11 +565,11 @@ impl NitroApp {
             match relaunch_elevated() {
                 Ok(()) => {
                     self.force_quit = true;
+                    self.tray = None; // Before shutdown, so no dead icon is left behind.
                     if let Ok(mut bl) = self.bluelight.lock() {
                         bl.restore();
                     }
                     self.telemetry.shutdown();
-                    self.tray = None;
                     std::process::exit(0);
                 }
                 Err(e) => self.elevate_error = Some(e),

@@ -6,6 +6,7 @@ mod config;
 mod ec_hid;
 mod personal;
 mod power_plan;
+mod single_instance;
 mod telemetry;
 mod tray;
 mod ui;
@@ -51,6 +52,10 @@ fn main() -> eframe::Result<()> {
 
     let start_hidden = args.iter().any(|a| a == "--tray" || a == "--minimized");
 
+    let Some(instance) = single_instance::acquire(start_hidden) else {
+        return Ok(());
+    };
+
     unsafe {
         FreeConsole();
     }
@@ -68,6 +73,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "nitro-rs",
         options,
-        Box::new(move |cc| Ok(Box::new(ui::NitroApp::new(cc, start_hidden)))),
+        Box::new(move |cc| Ok(Box::new(ui::NitroApp::new(cc, start_hidden, instance)))),
     )
 }
